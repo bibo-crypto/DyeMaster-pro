@@ -12,6 +12,12 @@ _VERSION_RE = re.compile(
     r"^(?:v|V)?(?P<core>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
     r"(?P<suffix>[-+][0-9A-Za-z.-]+)?$"
 )
+_COMPARISON_VERSION_RE = re.compile(
+    r"^(?:v|V)?(?P<core>0|[1-9]\d*)"
+    r"(?:\.(?P<minor>0|[1-9]\d*))?"
+    r"(?:\.(?P<patch>0|[1-9]\d*))?"
+    r"(?P<suffix>[-+][0-9A-Za-z.-]+)?$"
+)
 
 
 def canonical_version(value: str) -> str:
@@ -24,10 +30,11 @@ def canonical_version(value: str) -> str:
 
 
 def version_key(value: str) -> tuple[int, int, int, tuple]:
-    """Return a comparable key where prereleases sort before the final release."""
-    canonical = canonical_version(value)
-    match = _VERSION_RE.fullmatch(canonical)
-    assert match is not None
+    """Return a comparable key, accepting abbreviated numeric versions."""
+    raw = str(value or "").strip()
+    match = _COMPARISON_VERSION_RE.fullmatch(raw)
+    if not match:
+        raise ValueError(f"Invalid release tag/version: {value!r}")
     suffix = match.group("suffix") or ""
     if not suffix:
         pre_key = (1,)
@@ -37,7 +44,12 @@ def version_key(value: str) -> tuple[int, int, int, tuple]:
         for part in parts:
             parsed.append((0, int(part)) if part.isdigit() else (1, part.lower()))
         pre_key = (0, *parsed)
-    return int(match.group("core")), int(match.group("minor")), int(match.group("patch")), pre_key
+    return (
+        int(match.group("core")),
+        int(match.group("minor") or 0),
+        int(match.group("patch") or 0),
+        pre_key,
+    )
 
 
 def release_zip_name(tag: str) -> str:

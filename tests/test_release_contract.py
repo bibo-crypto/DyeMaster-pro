@@ -30,6 +30,12 @@ def test_canonical_version_and_release_zip_name():
         canonical_version("latest")
 
 
+def test_version_key_accepts_abbreviated_numeric_versions():
+    assert version_key("1.10") > version_key("1.9.9")
+    with pytest.raises(ValueError):
+        canonical_version("1.10")
+
+
 def test_payload_version_must_match_tag(tmp_path):
     payload = _make_payload(tmp_path)
     assert validate_payload_version(payload, "v1.0.5") == "1.0.5"

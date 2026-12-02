@@ -164,11 +164,13 @@ class AppUpdater:
             install_writable = _is_dir_writable(install_dir)
             staging_root = install_dir if install_writable else _get_user_update_root()
             os.makedirs(staging_root, exist_ok=True)
+            update_root = _get_user_update_root()
+            os.makedirs(update_root, exist_ok=True)
 
             staging_dir  = os.path.join(staging_root, "_update_staging")
             zip_path     = os.path.join(staging_dir, "update.zip")
             extract_dir  = os.path.join(staging_dir, "extracted")
-            bat_path     = os.path.join(staging_root, f"_{exe_stem}_update.bat")
+            bat_path     = os.path.join(update_root, f"_{exe_stem}_update.bat")
 
             # Clean up old staging
             for path in (bat_path,):
@@ -338,7 +340,7 @@ class AppUpdater:
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 _clear_pending_restore()
                 return False
-            if self._sha256_of_file(zip_path) != expected_sha:
+            if type(self)._sha256_of_file(zip_path) != expected_sha:
                 messagebox.showerror(
                     "Update Error",
                     "The downloaded update failed its integrity check (SHA-256 mismatch).\n"
@@ -364,7 +366,7 @@ class AppUpdater:
                 return False
 
             os.makedirs(extract_dir, exist_ok=True)
-            self._safe_extract_zip(zip_path, extract_dir)
+            type(self)._safe_extract_zip(zip_path, extract_dir)
 
             # Find the new exe inside the extracted folder.
             # Supports two layouts:
