@@ -28,6 +28,7 @@ from tkinter import messagebox, ttk
 import zipfile
 
 import requests
+from app.release import canonical_version, validate_payload_version, validate_release_zip, version_key
 from ui.theme_tokens import show_on_top
 
 
@@ -112,8 +113,8 @@ class AppUpdater:
             resp     = self._http_get(self.api_url, headers=headers, timeout=15)
             resp.raise_for_status()
             data     = resp.json()
-            raw_ver  = data.get("tag_name", self.current_version)
-            ver      = raw_ver.lstrip("vV").strip() or self.current_version
+            raw_ver = data.get("tag_name", "")
+            ver = canonical_version(raw_ver)
             zip_url, ver_url = self._extract_asset_urls(data)
             if not zip_url:
                 return False, self.current_version, "", None
@@ -329,7 +330,15 @@ class AppUpdater:
 
             # ── Validate & extract zip ───────────────────────────────── #
             expected_sha = download_info.get("zip_sha256") if isinstance(download_info, dict) else None
-            if expected_sha and self._sha256_of_file(zip_path) != expected_sha:
+            if not expected_sha:
+                messagebox.showerror(
+                    "Update Error",
+                    "The release ZIP has no SHA-256 digest; the update was cancelled.",
+                )
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _clear_pending_restore()
+                return False
+            if self._sha256_of_file(zip_path) != expected_sha:
                 messagebox.showerror(
                     "Update Error",
                     "The downloaded update failed its integrity check (SHA-256 mismatch).\n"
@@ -342,6 +351,16 @@ class AppUpdater:
             if not zipfile.is_zipfile(zip_path):
                 messagebox.showerror("Update Error", "Downloaded file is not a valid ZIP.")
                 shutil.rmtree(staging_dir, ignore_errors=True)
+                return False
+
+            try:
+                # Release packages use the canonical executable name even if
+                # an older installation was launched under a legacy name.
+                validate_release_zip(zip_path, latest_version, exe_name="DyeMasterPro.exe")
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                messagebox.showerror("Update Error", f"Release package validation failed:\n{exc}")
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _clear_pending_restore()
                 return False
 
             os.makedirs(extract_dir, exist_ok=True)
@@ -372,28 +391,40 @@ class AppUpdater:
 
             new_exe_dir = os.path.dirname(new_exe)   # folder containing new exe
 
+            try:
+                validate_payload_version(new_exe_dir, latest_version)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Update Error", f"Release version validation failed:\n{exc}")
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _clear_pending_restore()
+                return False
+
             # Write version.txt into staging so bat can deploy it
             ver_target_in_staging = os.path.join(new_exe_dir, "version.txt")
             try:
                 with open(ver_target_in_staging, "w", encoding="utf-8") as vf:
-                    vf.write((latest_version or self.current_version).strip())
+                    vf.write(canonical_version(latest_version) + "\n")
             except Exception:
                 pass
 
             # ── Build the batch updater ──────────────────────────────── #
-            # Strategy:
-            #   - cd into install_dir
-            #   - rename main.exe → main.exe.old
-            #   - copy all files from new_exe_dir → install_dir  (xcopy)
-            #   - launch new main.exe
-            #   - cleanup
+            # Keep a complete copy of the old installation until the new
+            # process confirms startup.  This is deliberately a batch helper
+            # because the running Windows executable must exit before files
+            # can be replaced.
 
             pid = os.getpid()
+            backup_dir = os.path.join(_get_user_update_root(), f"_update_backup_{pid}")
+            if os.path.realpath(backup_dir).startswith(os.path.realpath(install_dir) + os.sep):
+                backup_dir = os.path.join(os.path.dirname(install_dir), f".DyeMasterPro_backup_{pid}")
+            success_marker = os.path.join(_get_user_update_root(), f"_update_success_{pid}.marker")
 
             bat = [
                 "@echo off",
                 "setlocal",
                 f'cd /D "{install_dir}"',
+                f'set "BACKUP_DIR={backup_dir}"',
+                f'set "SUCCESS_MARKER={success_marker}"',
                 "",
                 ":: ── Wait for old process to exit ──────────────────────────",
                 ":WAIT",
@@ -405,29 +436,45 @@ class AppUpdater:
                 ":: Extra settle – wait for Windows to release file handles",
                 "ping 127.0.0.1 -n 5 -w 1000 >nul",
                 "",
-                ":: ── Backup current exe ─────────────────────────────────────",
-                f'if exist "{exe_name}.old" del /F /Q "{exe_name}.old"',
-                f'ren "{exe_name}" "{exe_name}.old"',
-                f'if not exist "{exe_name}.old" (',
-                '  echo ERROR: Could not rename current exe - aborting.',
-                '  goto CLEANUP',
-                ')',
+                ":: ── Backup the complete current installation ───────────────",
+                'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%"',
+                'robocopy "' + install_dir + '" "%BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "_update_staging" /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+                'if errorlevel 8 (echo ERROR: Could not back up current installation.& goto ABORT)',
                 "",
-                ":: ── Copy new files into place (xcopy overwrites everything) ─",
-                f'xcopy /E /Y /I /Q "{new_exe_dir}\\*" "{install_dir}\\"',
+                ":: ── Copy new files into place ───────────────────────────────",
+                f'xcopy /E /Y /I /Q "{new_exe_dir}\\*" "{install_dir}\\" >nul',
+                'if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)',
                 f'if not exist "{exe_name}" (',
-                '  echo ERROR: New exe not found after copy - rolling back.',
-                f'  ren "{exe_name}.old" "{exe_name}"',
-                '  goto CLEANUP',
+                '  echo ERROR: New exe not found after copy.',
+                '  goto ROLLBACK',
                 ')',
                 "",
-                ":: ── Launch new version ─────────────────────────────────────",
+                ":: ── Launch and wait for main.py startup confirmation ───────",
+                'set "DYEMASTER_UPDATE_SUCCESS_MARKER=%SUCCESS_MARKER%"',
                 f'start "" /D "{install_dir}" "{exe_name}"',
+                'set /a ATTEMPTS=0',
+                ':WAIT_SUCCESS',
+                'if exist "%SUCCESS_MARKER%" goto SUCCESS',
+                'set /a ATTEMPTS+=1',
+                'if %ATTEMPTS% GEQ 30 goto ROLLBACK',
+                'ping 127.0.0.1 -n 2 -w 1000 >nul',
+                'goto WAIT_SUCCESS',
                 "",
+                ":ROLLBACK",
+                'echo Update failed; restoring the previous installation.',
+                'if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + install_dir + '" /MIR /XD "%BACKUP_DIR%" "_update_staging" /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+                'goto CLEANUP',
+                "",
+                ":SUCCESS",
+                'echo Update startup confirmed.',
+                'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%"',
+                "goto CLEANUP",
+                "",
+                ":ABORT",
+                "echo Update aborted before deployment.",
                 ":CLEANUP",
-                "ping 127.0.0.1 -n 4 -w 1000 >nul",
-                f'if exist "{exe_name}.old" del /F /Q "{exe_name}.old"',
                 f'if exist "{staging_dir}" rmdir /S /Q "{staging_dir}"',
+                'if exist "%SUCCESS_MARKER%" del /F /Q "%SUCCESS_MARKER%"',
                 'del /F /Q "%~f0"',
                 "endlocal",
             ]
@@ -606,9 +653,8 @@ class AppUpdater:
             return s.get(url, **kwargs)
 
     def _download_file(self, url: str, destination: str, progress_callback=None):
-        if url.startswith("file://"):
-            shutil.copy2(url[7:], destination)
-            return
+        if not str(url).lower().startswith("https://"):
+            raise ValueError("Release downloads must use HTTPS")
         tmp     = destination + ".part"
         written = 0
         try:
@@ -636,18 +682,7 @@ class AppUpdater:
             raise
 
     def _is_newer(self, latest: str, current: str) -> bool:
-        def _v(s):
-            # Strip leading v/V and any pre-release suffix (-beta, -rc1 etc.)
-            s = str(s).lstrip("vV").strip()
-            parts = []
-            for p in s.split("."):
-                p = re.split(r"[-+]", p)[0]
-                try:    parts.append(int(p))
-                except Exception: parts.append(0)
-            while len(parts) < 3:
-                parts.append(0)
-            return tuple(parts[:3])
         try:
-            return _v(latest) > _v(current)
-        except Exception:
-            return str(latest).lstrip("vV") > str(current).lstrip("vV")
+            return version_key(latest) > version_key(current)
+        except ValueError:
+            return False

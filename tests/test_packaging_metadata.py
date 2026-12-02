@@ -15,6 +15,17 @@ def test_spec_places_version_file_next_to_executable():
     assert "contents_directory='.'" in spec
 
 
+def test_build_script_creates_and_validates_tagged_release_zip():
+    root = Path(__file__).resolve().parents[1]
+    build = (root / "BUILD.bat").read_text(encoding="utf-8")
+    assert "Usage: BUILD.bat [tag]" in build
+    assert "DyeMasterPro-!RELEASE_VERSION!.zip" in build
+    assert "Compress-Archive" in build
+    assert "DyeMasterPro.exe" in build
+    assert "version.txt" in build
+    assert "goto :FAIL_RESTORE" in build
+
+
 def test_packaged_version_resolution_prefers_executable_directory(monkeypatch, tmp_path):
     import sys
     import app.config as config

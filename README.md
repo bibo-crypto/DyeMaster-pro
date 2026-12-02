@@ -85,8 +85,14 @@ python tools/audit.py
 ## 📦 بناء نسخة تنفيذية (exe)
 
 ```bash
-BUILD.bat
+BUILD.bat v1.0.5
 ```
+
+ينشئ السكربت نسخة PyInstaller onedir ثم يحزمها في:
+`dist\DyeMasterPro-1.0.5.zip`.
+يجب استخدام قيمة الـtag نفسها عند إنشاء GitHub Release؛ يحتوي الملف المضغوط على
+`DyeMasterPro.exe` و`version.txt` وباقي ملفات التشغيل المطلوبة للتحديث داخل التطبيق.
+إذا لم تمرّ فحوصات الملف التنفيذي أو الـZIP يتوقف السكربت بحالة فشل ولا يعلن نجاح البناء.
 
 ## 👤 المطور
 

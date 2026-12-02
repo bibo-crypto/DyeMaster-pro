@@ -163,45 +163,21 @@ def acquire_single_instance():
 
 
 def _restore_pending_database():
-    """
-    After a successful update, restore the pre-update database backup.
-    The marker file is always removed, even if restore fails,
-    so we never attempt a stale restore on subsequent launches.
-    """
+    from app.update_restore import restore_pending_database
+    restore_pending_database()
+
+
+def _mark_update_startup_success():
+    """Signal the generated updater batch after the new process starts."""
+    marker = os.environ.get("DYEMASTER_UPDATE_SUCCESS_MARKER", "").strip()
+    if not marker:
+        return
     try:
-        from app.config import BACKUP_DIR
-        marker = os.path.join(BACKUP_DIR, "pending_update_restore.txt")
-        if not os.path.isfile(marker):
-            return  # nothing to do
-
-        backup_path = ""
-        try:
-            with open(marker, "r", encoding="utf-8") as mf:
-                backup_path = mf.read().strip()
-        except Exception as read_err:
-            print(f"[Updater] Could not read restore marker: {read_err}")
-        finally:
-            # Always remove marker — prevents repeated restore attempts
-            try:
-                os.remove(marker)
-            except Exception:
-                pass
-
-        if not backup_path:
-            print("[Updater] Restore marker was empty — skipping.")
-            return
-
-        if not os.path.isfile(backup_path):
-            print(f"[Updater] Backup file not found, skipping restore: {backup_path}")
-            return
-
-        from app.database import DatabaseManager
-        db = DatabaseManager()
-        db.restore_database(backup_path)
-        print(f"[Updater] Database restored from: {backup_path}")
-
-    except Exception as e:
-        print(f"[Updater] Failed pending DB restore: {e}")
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+    except Exception as exc:
+        _trace_startup(f"update success marker failed: {exc}")
 
 
 def main():
@@ -213,6 +189,7 @@ def main():
         _trace_startup("single-instance lock not acquired; exiting")
         sys.exit(0)
     _restore_pending_database()
+    _mark_update_startup_success()
 
     try:
         root = tk.Tk()
