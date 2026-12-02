@@ -189,7 +189,6 @@ def main():
         _trace_startup("single-instance lock not acquired; exiting")
         sys.exit(0)
     _restore_pending_database()
-    _mark_update_startup_success()
 
     try:
         root = tk.Tk()
@@ -204,6 +203,9 @@ def main():
             login_success[0] = True
 
         LoginWindow(root, on_success_callback=on_login_success)
+        # The updater may delete its backup only after both Tk and LoginWindow
+        # have initialized successfully; authentication is not required here.
+        _mark_update_startup_success()
         root.mainloop()
 
         if login_success[0]:

@@ -100,3 +100,8 @@ def test_generated_update_batch_retains_rollback_and_startup_handshake(monkeypat
     assert "robocopy" in content
     assert "ROLLBACK" in content
     assert "DYEMASTER_UPDATE_SUCCESS_MARKER" in content
+    assert "if %ATTEMPTS% GEQ 30 goto ROLLBACK" in content
+    assert content.index(":ROLLBACK") < content.index(":SUCCESS")
+    assert content.index('if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + str(tmp_path)) < content.index(":SUCCESS")
+    success_block = content.split(":SUCCESS", 1)[1]
+    assert 'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%"' in success_block
