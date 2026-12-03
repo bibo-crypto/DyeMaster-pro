@@ -13,8 +13,8 @@ pytestmark = pytest.mark.windows
 def _run_recovery(tmp_path, *, corrupt_backup=False, remove_backup=False):
     install = tmp_path / "DyeMaster Pro Install"
     updates = tmp_path / "DyeMaster Pro Updates"
-    install.mkdir()
-    updates.mkdir()
+    install.mkdir(parents=True)
+    updates.mkdir(parents=True)
     exe = install / "DyeMasterPro.exe"
     exe.write_bytes(b"new-installation")
     (install / "runtime.dll").write_bytes(b"new-runtime")
@@ -28,6 +28,7 @@ def _run_recovery(tmp_path, *, corrupt_backup=False, remove_backup=False):
     original.mkdir()
     (original / "DyeMasterPro.exe").write_bytes(b"old-installation")
     (original / "runtime.dll").write_bytes(b"old-runtime")
+    (original / "healthy.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii", newline="")
     backup = updates / "backup"
     create_verified_backup(original, backup)
     assert verify_backup(backup)
