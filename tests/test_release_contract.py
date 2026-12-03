@@ -24,7 +24,7 @@ def _make_payload(root: Path, version: str = "1.0.5") -> Path:
 
 def test_canonical_version_and_release_zip_name():
     assert canonical_version("v1.0.5") == "1.0.5"
-    assert release_zip_name("v1.0.5") == "DyeMasterPro-1.0.5.zip"
+    assert release_zip_name("v1.0.5") == "DyeMasterPro.zip"
     assert version_key("1.0.5-rc1") < version_key("1.0.5-rc2") < version_key("1.0.5")
     with pytest.raises(ValueError):
         canonical_version("latest")
@@ -44,20 +44,21 @@ def test_payload_version_must_match_tag(tmp_path):
         validate_payload_version(payload, "1.0.5")
 
 
-def test_release_zip_contract_accepts_nested_onedir_payload(tmp_path):
-    payload = _make_payload(tmp_path)
-    archive = tmp_path / "DyeMasterPro-1.0.5.zip"
+def test_release_zip_contract_accepts_nested_onedir_payload_with_any_embedded_version(tmp_path):
+    payload = _make_payload(tmp_path, version="0.9.9")
+    archive = tmp_path / "DyeMasterPro.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         for path in payload.rglob("*"):
             if path.is_file():
                 zf.write(path, Path("DyeMasterPro") / path.relative_to(payload))
-    validate_release_zip(archive, "v1.0.5")
+    # The Release tag is authoritative; ZIP's embedded version is ignored.
+    validate_release_zip(archive)
 
 
-def test_release_zip_contract_rejects_missing_executable_or_wrong_version(tmp_path):
-    payload = _make_payload(tmp_path, "1.0.4")
+def test_release_zip_contract_rejects_missing_executable_independent_of_version(tmp_path):
+    payload = _make_payload(tmp_path, "0.9.9")
     archive = tmp_path / "bad.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         zf.write(payload / "version.txt", "DyeMasterPro/version.txt")
     with pytest.raises(ValueError, match="missing DyeMasterPro.exe"):
-        validate_release_zip(archive, "1.0.5")
+        validate_release_zip(archive)
