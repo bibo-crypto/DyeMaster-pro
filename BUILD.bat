@@ -18,7 +18,6 @@ if not defined RELEASE_VERSION (
     for /f "usebackq delims=" %%V in ("version.txt") do if not defined RELEASE_VERSION set "RELEASE_VERSION=%%V"
 )
 if not defined RELEASE_VERSION goto :FAIL_NO_VERSION
-set "DYE_MASTER_VERSION=!RELEASE_VERSION!"
 if /i "!RELEASE_VERSION:~0,1!"=="v" set "RELEASE_VERSION=!RELEASE_VERSION:~1!"
 
 REM Canonicalize and validate the requested release tag before touching version.txt.
@@ -28,6 +27,7 @@ if errorlevel 1 goto :FAIL_BAD_VERSION
 set /p RELEASE_VERSION=<"!CANONICAL_VERSION_FILE!"
 del /q "!CANONICAL_VERSION_FILE!" >nul 2>&1
 if not defined RELEASE_VERSION goto :FAIL_BAD_VERSION
+set "DYE_MASTER_VERSION=!RELEASE_VERSION!"
 
 python --version >nul 2>&1
 if errorlevel 1 goto :FAIL_PYTHON
