@@ -53,7 +53,7 @@ def _atomic_write_json(path: Path, value: dict) -> None:
 def read_journal(update_root: str | Path) -> dict | None:
     path = journal_path(update_root)
     try:
-        with path.open("r", encoding="utf-8") as stream:
+        with path.open("r", encoding="utf-8-sig") as stream:
             value = json.load(stream)
         return value if isinstance(value, dict) else None
     except (OSError, ValueError, TypeError):
