@@ -81,7 +81,6 @@ def test_generated_update_batch_retains_rollback_and_startup_handshake(monkeypat
         Path(destination, "version.txt").write_text("1.0.5\n", encoding="utf-8"),
     ))
     monkeypatch.setattr("app.updater.AppUpdater._find_exe_in_dir", lambda self, root, exe_name: str(Path(root) / "DyeMasterPro.exe"))
-    monkeypatch.setattr("app.updater.validate_payload_version", lambda *args, **kwargs: "1.0.5")
     monkeypatch.setattr("app.updater.subprocess.CREATE_NO_WINDOW", 0, raising=False)
     monkeypatch.setattr("app.updater.subprocess.DETACHED_PROCESS", 0, raising=False)
     class DummyProcess:
