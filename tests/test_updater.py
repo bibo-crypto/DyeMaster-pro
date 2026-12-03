@@ -7,7 +7,8 @@ import pytest
 
 pytest.importorskip("tkinter")
 
-from app.updater import AppUpdater
+from app.updater import AppUpdater, UpdateRecoveryBlocked, recover_interrupted_update
+from app.update_transaction import RECOVERY_LOCK_NAME, read_journal, write_journal
 
 
 def test_version_comparison_handles_v_prefix_prereleases_and_invalid_tags():
@@ -108,6 +109,9 @@ def test_generated_update_batch_retains_rollback_and_startup_handshake(monkeypat
     assert "backup_verified" in content
     assert "rollback_started" in content
     assert "_verify_update_tree.ps1" in content
+    assert "DEPLOY_STARTED" in content
+    assert "-Stage aborted" in content
+    assert "-Stage recovery_failed" in content
 
 
 def test_update_rejects_insufficient_staging_space(monkeypatch, tmp_path):
@@ -125,3 +129,69 @@ def test_update_rejects_insufficient_staging_space(monkeypatch, tmp_path):
     monkeypatch.setattr("app.updater.shutil.disk_usage", lambda path: SimpleNamespace(free=0))
 
     assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}, "1.0.5") is False
+
+
+def test_interrupted_pre_replacement_transaction_is_aborted_without_helper(monkeypatch, tmp_path):
+    root = tmp_path / "updates"
+    write_journal(root, stage="prepared", success_marker=str(root / "marker"))
+    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(root))
+    assert recover_interrupted_update() is False
+    assert read_journal(root)["stage"] == "aborted"
+
+
+def test_recovery_failure_blocks_startup_and_is_not_retried(monkeypatch, tmp_path):
+    root = tmp_path / "updates"
+    write_journal(root, stage="replacement_started", recovery_bat=str(root / "missing.bat"))
+    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(root))
+    with pytest.raises(UpdateRecoveryBlocked):
+        recover_interrupted_update()
+    assert read_journal(root)["stage"] == "recovery_failed"
+    with pytest.raises(UpdateRecoveryBlocked):
+        recover_interrupted_update()
+
+
+def test_concurrent_recovery_is_blocked(monkeypatch, tmp_path):
+    root = tmp_path / "updates"
+    root.mkdir()
+    recovery = root / "recovery.bat"
+    recovery.write_text("@echo off\n", encoding="ascii")
+    write_journal(root, stage="replacement_started", recovery_bat=str(recovery))
+    (root / RECOVERY_LOCK_NAME).write_text("active", encoding="ascii")
+    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(root))
+    with pytest.raises(UpdateRecoveryBlocked):
+        recover_interrupted_update()
+
+
+def test_corrupt_transaction_journal_blocks_startup(monkeypatch, tmp_path):
+    root = tmp_path / "updates"
+    root.mkdir()
+    (root / "_update_transaction.json").write_text("not-json", encoding="utf-8")
+    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(root))
+    with pytest.raises(UpdateRecoveryBlocked):
+        recover_interrupted_update()
+
+
+def test_helper_launch_failure_marks_transaction_aborted(monkeypatch, tmp_path):
+    updater = AppUpdater("1.0.0")
+    update_root = tmp_path / "user-updates"
+    monkeypatch.setattr("app.updater.sys.frozen", True, raising=False)
+    monkeypatch.setattr("app.updater.sys.executable", str(tmp_path / "DyeMasterPro.exe"))
+    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(update_root))
+    monkeypatch.setattr("app.updater._is_dir_writable", lambda path: True)
+    monkeypatch.setattr("app.updater._get_install_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("app.updater.messagebox.showerror", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.updater.messagebox.showwarning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(updater, "_download_file", lambda url, destination, progress_callback=None: Path(destination).write_bytes(b"zip"))
+    monkeypatch.setattr("app.updater.zipfile.is_zipfile", lambda path: True)
+    monkeypatch.setattr("app.updater.AppUpdater._sha256_of_file", lambda path: "digest")
+    monkeypatch.setattr("app.updater.validate_release_zip", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.updater.AppUpdater._safe_extract_zip", lambda zip_path, destination: Path(destination, "DyeMasterPro.exe").write_bytes(b"exe"))
+    monkeypatch.setattr("app.updater.AppUpdater._find_exe_in_dir", lambda self, root, exe_name: str(Path(root) / "DyeMasterPro.exe"))
+    monkeypatch.setattr("app.updater.subprocess.CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr("app.updater.subprocess.DETACHED_PROCESS", 0, raising=False)
+    def fail_launch(*args, **kwargs):
+        raise OSError("cmd unavailable")
+    monkeypatch.setattr("app.updater.subprocess.Popen", fail_launch)
+
+    assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}, "1.0.5") is False
+    assert read_journal(update_root)["stage"] == "aborted"

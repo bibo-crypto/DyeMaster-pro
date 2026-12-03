@@ -11,7 +11,10 @@ import tempfile
 from typing import Iterable
 
 JOURNAL_NAME = "_update_transaction.json"
+TRANSACTION_LOCK_NAME = "_update_transaction.lock"
+RECOVERY_LOCK_NAME = "_update_recovery.lock"
 TERMINAL_STAGES = {"confirmed", "rolled_back", "aborted"}
+RECOVERY_BLOCKED_STAGES = {"recovery_failed"}
 PROTECTED_DIRS = {"data", "backups", "logs", "exports", "settings", "userdata", "user_data"}
 PROTECTED_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 
@@ -63,21 +66,46 @@ def write_journal(update_root: str | Path, **fields) -> Path:
     current.update(fields)
     current["updated_at"] = utc_now()
     _atomic_write_json(path, current)
+    if current.get("stage") in TERMINAL_STAGES:
+        try:
+            (Path(update_root) / TRANSACTION_LOCK_NAME).unlink()
+        except OSError:
+            pass
     return path
 
 
 def begin_journal(update_root: str | Path, *, install_dir: str, backup_dir: str, version: str, pid: int, recovery_bat: str) -> Path:
-    return write_journal(
-        update_root,
-        schema=1,
-        stage="prepared",
-        install_dir=os.path.abspath(install_dir),
-        backup_dir=os.path.abspath(backup_dir),
-        version=str(version),
-        pid=int(pid),
-        recovery_bat=os.path.abspath(recovery_bat),
-        started_at=utc_now(),
-    )
+    root = Path(update_root)
+    existing_path = journal_path(root)
+    existing = read_journal(root)
+    if existing_path.exists() and existing is None:
+        raise RuntimeError("Cannot start an update with a corrupt transaction journal")
+    if existing and existing.get("stage") not in TERMINAL_STAGES:
+        raise RuntimeError("Another update transaction is already active")
+    lock_path = root / TRANSACTION_LOCK_NAME
+    if existing and existing.get("stage") in TERMINAL_STAGES:
+        lock_path.unlink(missing_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError as exc:
+        raise RuntimeError("Another update transaction is already active") from exc
+    try:
+        return write_journal(
+            update_root,
+            schema=1,
+            stage="prepared",
+            install_dir=os.path.abspath(install_dir),
+            backup_dir=os.path.abspath(backup_dir),
+            version=str(version),
+            pid=int(pid),
+            recovery_bat=os.path.abspath(recovery_bat),
+            started_at=utc_now(),
+        )
+    except BaseException:
+        lock_path.unlink(missing_ok=True)
+        raise
 
 
 def is_protected(relative: Path) -> bool:

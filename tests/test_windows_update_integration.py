@@ -1,56 +1,93 @@
 import os
 from pathlib import Path
+import subprocess
 
 import pytest
 
-from app.update_transaction import (
-    create_verified_backup,
-    restore_verified_backup,
-    verify_backup,
-    write_journal,
-)
+from app.update_transaction import create_verified_backup, verify_backup, write_journal, read_journal
+from app.updater import _write_journal_script, _write_recovery_bat, _write_verify_script
 
 pytestmark = pytest.mark.windows
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires Windows file replacement semantics")
-def test_windows_replacement_rollback_and_locked_file_with_spaces(tmp_path):
+def _run_recovery(tmp_path, *, corrupt_backup=False, remove_backup=False):
     install = tmp_path / "DyeMaster Pro Install"
+    updates = tmp_path / "DyeMaster Pro Updates"
     install.mkdir()
+    updates.mkdir()
     exe = install / "DyeMasterPro.exe"
-    exe.write_bytes(b"old-executable")
-    (install / "runtime.dll").write_bytes(b"old-runtime")
+    exe.write_bytes(b"new-installation")
+    (install / "runtime.dll").write_bytes(b"new-runtime")
     (install / "data").mkdir()
     database = install / "data" / "dyemasterpro.db"
     database.write_bytes(b"live-database")
-    backup = tmp_path / "DyeMaster Pro Backup"
+    healthy = install / "healthy.cmd"
+    healthy.write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii", newline="")
 
-    with exe.open("rb") as locked:
-        create_verified_backup(install, backup)
-        assert verify_backup(backup)
-        assert locked.read(4) == b"old-"
+    original = tmp_path / "DyeMaster Pro Original"
+    original.mkdir()
+    (original / "DyeMasterPro.exe").write_bytes(b"old-installation")
+    (original / "runtime.dll").write_bytes(b"old-runtime")
+    backup = updates / "backup"
+    create_verified_backup(original, backup)
+    assert verify_backup(backup)
+    if corrupt_backup:
+        (backup / "DyeMasterPro.exe").write_bytes(b"corrupt-backup")
+    if remove_backup:
+        for path in backup.rglob("*"):
+            if path.is_file():
+                path.unlink()
+        backup.rmdir()
 
-    exe.write_bytes(b"new-executable")
-    (install / "runtime.dll").write_bytes(b"new-runtime")
-    restore_verified_backup(backup, install)
-    assert exe.read_bytes() == b"old-executable"
+    journal = updates / "_update_transaction.json"
+    journal_script = updates / "_update_journal.ps1"
+    verify_script = updates / "_verify_update_tree.ps1"
+    recovery = updates / "recovery helper.bat"
+    _write_journal_script(str(journal_script), str(journal))
+    _write_verify_script(str(verify_script))
+    _write_recovery_bat(str(recovery), str(install), str(backup), str(journal_script), str(verify_script), "healthy.cmd")
+    write_journal(updates, stage="replacement_started", recovery_bat=str(recovery), success_marker=str(updates / "marker"))
+
+    completed = subprocess.run(
+        ["cmd.exe", "/C", str(recovery)],
+        cwd=str(install),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return completed, install, database, journal
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows cmd.exe and robocopy")
+def test_actual_recovery_helper_restores_with_spaces_and_preserves_database(tmp_path):
+    completed, install, database, journal = _run_recovery(tmp_path)
+    assert completed.returncode == 0
+    assert (install / "DyeMasterPro.exe").read_bytes() == b"old-installation"
     assert (install / "runtime.dll").read_bytes() == b"old-runtime"
     assert database.read_bytes() == b"live-database"
+    assert read_journal(tmp_path / "DyeMaster Pro Updates")["stage"] == "rolled_back"
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires Windows recovery helper")
-def test_windows_interrupted_journal_recovery_request(monkeypatch, tmp_path):
-    root = tmp_path / "DyeMaster Pro Updates"
-    root.mkdir()
-    recovery = root / "recovery.bat"
-    recovery.write_text("@echo off\r\n", encoding="ascii")
-    marker = root / "success.marker"
-    write_journal(root, stage="replacement_started", recovery_bat=str(recovery), success_marker=str(marker))
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows cmd.exe and robocopy")
+def test_actual_recovery_helper_rejects_corrupt_or_missing_backup_without_starting_app(tmp_path):
+    completed, install, _, journal = _run_recovery(tmp_path, corrupt_backup=True)
+    assert completed.returncode == 0
+    assert read_journal(tmp_path / "DyeMaster Pro Updates")["stage"] == "recovery_failed"
+    assert (install / "DyeMasterPro.exe").read_bytes() != b"old-installation"
 
-    calls = []
-    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(root))
-    monkeypatch.setattr("app.updater.subprocess.Popen", lambda args, **kwargs: calls.append(args))
-    from app.updater import recover_interrupted_update
+    completed, _, _, _ = _run_recovery(tmp_path / "missing", remove_backup=True)
+    assert completed.returncode == 0
+    assert read_journal(tmp_path / "missing" / "DyeMaster Pro Updates")["stage"] == "recovery_failed"
 
-    assert recover_interrupted_update() is True
-    assert calls and calls[0][0].lower() == "cmd.exe"
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows file locking semantics")
+def test_windows_locked_executable_is_retried_by_real_backup_command(tmp_path):
+    install = tmp_path / "Locked DyeMaster Install"
+    install.mkdir()
+    locked = install / "DyeMasterPro.exe"
+    locked.write_bytes(b"locked-old")
+    with locked.open("rb") as handle:
+        backup = tmp_path / "Locked DyeMaster Backup"
+        create_verified_backup(install, backup)
+        assert verify_backup(backup)
+        assert handle.read() == b"locked-old"

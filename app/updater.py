@@ -30,8 +30,11 @@ import zipfile
 import requests
 from app.release import canonical_version, validate_release_zip, version_key
 from app.update_transaction import (
+    JOURNAL_NAME,
     PROTECTED_DIRS,
     PROTECTED_SUFFIXES,
+    RECOVERY_BLOCKED_STAGES,
+    RECOVERY_LOCK_NAME,
     TERMINAL_STAGES,
     begin_journal,
     read_journal,
@@ -112,13 +115,17 @@ Move-Item -LiteralPath $tmp -Destination $journal -Force
 $log = Join-Path (Join-Path (Split-Path -Parent $journal) 'logs') 'updater.log'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null
 Add-Content -LiteralPath $log -Value ("[" + [DateTime]::UtcNow.ToString("o") + "] stage=" + $Stage)
+if (@('confirmed','rolled_back','aborted') -contains $Stage) {{
+  Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $journal) '_update_recovery.lock') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $journal) '_update_transaction.lock') -Force -ErrorAction SilentlyContinue
+}}
 '''
     with open(path, "w", encoding="utf-8", newline="\r\n") as stream:
         stream.write(content)
 
 
 def _write_verify_script(path: str) -> None:
-    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup)
+    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [switch]$RequireManifest)
 function Protected([string]$Relative) {
   $parts = $Relative -split '[\\/]'
   foreach ($part in $parts) { if (@('data','backups','logs','exports','settings','userdata','user_data') -contains $part.ToLowerInvariant()) { return $true } }
@@ -137,6 +144,18 @@ function Manifest([string]$Root) {
 }
 $sourceManifest = Manifest $Source
 $backupManifest = Manifest $Backup
+if ($ManifestPath) {
+  if (Test-Path -LiteralPath $ManifestPath) {
+    $expected = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $expectedKeys = @($expected.PSObject.Properties.Name)
+    if ($expectedKeys.Count -ne $sourceManifest.Count) { exit 1 }
+    foreach ($key in $expectedKeys) { if (!$sourceManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $expected.$key) { exit 1 } }
+  } elseif ($RequireManifest) {
+    exit 1
+  } else {
+    $sourceManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
+  }
+}
 if ($sourceManifest.Count -ne $backupManifest.Count) { exit 1 }
 foreach ($key in $sourceManifest.Keys) { if (!$backupManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $backupManifest[$key]) { exit 1 } }
 exit 0
@@ -149,9 +168,9 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
     lines = [
         "@echo off", "setlocal", "",
         f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage recovery_started',
-        f'robocopy "{backup_dir}" "{install_dir}" /MIR /XD "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
+        f'robocopy "{backup_dir}" "{install_dir}" /MIR /XD "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
         'if errorlevel 8 goto RECOVERY_FAILED',
-        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "{backup_dir}" -Backup "{install_dir}"',
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "{backup_dir}" -Backup "{install_dir}" -ManifestPath "{os.path.join(backup_dir, "_backup_manifest.json")}" -RequireManifest',
         'if errorlevel 1 goto RECOVERY_FAILED',
         f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage rolled_back',
         f'start "" /D "{install_dir}" "{exe_name}"',
@@ -163,27 +182,55 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
         stream.write("\r\n".join(lines))
 
 
+class UpdateRecoveryBlocked(RuntimeError):
+    """Raised when startup must not continue into an unverified installation."""
+
+
 def recover_interrupted_update() -> bool:
     """Start idempotent recovery for an unfinished transaction, if one exists."""
     root = _get_user_update_root()
     state = read_journal(root)
+    if state is None and os.path.isfile(os.path.join(root, JOURNAL_NAME)):
+        raise UpdateRecoveryBlocked("Transaction journal is corrupt and startup is blocked")
     if not state or state.get("stage") in TERMINAL_STAGES:
         return False
+    if state.get("stage") in RECOVERY_BLOCKED_STAGES:
+        raise UpdateRecoveryBlocked("Previous update recovery failed; installation remains blocked")
     marker = os.environ.get("DYEMASTER_UPDATE_SUCCESS_MARKER", "").strip()
     if marker and os.path.abspath(marker) == os.path.abspath(str(state.get("success_marker", ""))):
         return False
     if os.path.isfile(str(state.get("success_marker", ""))):
         write_journal(root, stage="confirmed")
         return False
+    stage = state.get("stage")
+    pre_replacement = stage in {"prepared", "backup_started", "backup_verified"}
     recovery_bat = str(state.get("recovery_bat", ""))
     if not recovery_bat or not os.path.isfile(recovery_bat):
+        if pre_replacement:
+            write_journal(root, stage="aborted", error="recovery helper missing before replacement")
+            return False
+        write_journal(root, stage="recovery_failed", error="recovery helper missing after replacement started")
+        raise UpdateRecoveryBlocked("Recovery helper is unavailable after replacement started")
+    if pre_replacement:
+        write_journal(root, stage="aborted", error="update interrupted before replacement")
         return False
+    recovery_lock = os.path.join(root, RECOVERY_LOCK_NAME)
+    try:
+        fd = os.open(recovery_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError as exc:
+        raise UpdateRecoveryBlocked("Another recovery helper is already running") from exc
     try:
         write_journal(root, stage="recovery_requested")
         subprocess.Popen(["cmd.exe", "/C", recovery_bat], close_fds=True)
         return True
-    except Exception:
-        return False
+    except Exception as exc:
+        try:
+            os.remove(recovery_lock)
+        except OSError:
+            pass
+        write_journal(root, stage="recovery_failed", error=f"could not launch recovery helper: {exc}")
+        raise UpdateRecoveryBlocked("Recovery helper could not be launched") from exc
 
 
 # ─────────────────────────────────────────────────────────────────────────── #
@@ -549,6 +596,7 @@ class AppUpdater:
                 f'set "BACKUP_DIR={backup_dir}"',
                 f'set "NEW_BACKUP_DIR={backup_dir}.tmp"',
                 f'set "SUCCESS_MARKER={success_marker}"',
+                'set "DEPLOY_STARTED=0"',
                 "",
                 ":: ── Wait for old process to exit ──────────────────────────",
                 ":WAIT",
@@ -563,9 +611,9 @@ class AppUpdater:
                 ":: ── Backup the complete current installation ───────────────",
                 f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage backup_started',
                 'if exist "%NEW_BACKUP_DIR%" rmdir /S /Q "%NEW_BACKUP_DIR%"',
-                'robocopy "' + install_dir + '" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
+                'robocopy "' + install_dir + '" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
                 'if errorlevel 8 (echo ERROR: Could not back up current installation.& goto ABORT)',
-                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "{install_dir}" -Backup "%NEW_BACKUP_DIR%"',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "{install_dir}" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\\_backup_manifest.json"',
                 'if errorlevel 1 (echo ERROR: Backup verification failed.& goto ABORT)',
                 'if exist "%BACKUP_DIR%" move /Y "%BACKUP_DIR%" "%BACKUP_DIR%.previous" >nul',
                 'move /Y "%NEW_BACKUP_DIR%" "%BACKUP_DIR%" >nul',
@@ -574,6 +622,7 @@ class AppUpdater:
                 "",
                 ":: ── Copy new files into place ───────────────────────────────",
                 f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage replacement_started',
+                'set "DEPLOY_STARTED=1"',
                 f'xcopy /E /Y /I /Q "{new_exe_dir}\\*" "{install_dir}\\" /EXCLUDE:"{os.path.join(update_root, "_update_exclude.txt")}" >nul',
                 'if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)',
                 f'if not exist "{exe_name}" (',
@@ -596,8 +645,8 @@ class AppUpdater:
                 ":ROLLBACK",
                 'echo Update failed; restoring the previous installation.',
                 f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage rollback_started',
-                'if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + install_dir + '" /MIR /XD "%BACKUP_DIR%" "_update_staging" "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
-                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "%BACKUP_DIR%" -Backup "{install_dir}"',
+                'if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + install_dir + '" /MIR /XD "%BACKUP_DIR%" "_update_staging" "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "%BACKUP_DIR%" -Backup "{install_dir}" -ManifestPath "%BACKUP_DIR%\\_backup_manifest.json" -RequireManifest',
                 'if errorlevel 1 (echo ERROR: Rollback verification failed.& goto ABORT)',
                 f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage rolled_back',
                 'goto CLEANUP',
@@ -609,6 +658,8 @@ class AppUpdater:
                 "",
                 ":ABORT",
                 "echo Update aborted before deployment.",
+                'if "%DEPLOY_STARTED%"=="0" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + journal_script + '" -Stage aborted',
+                'if "%DEPLOY_STARTED%"=="1" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + journal_script + '" -Stage recovery_failed',
                 ":CLEANUP",
                 f'if exist "{staging_dir}" rmdir /S /Q "{staging_dir}"',
                 'if exist "%SUCCESS_MARKER%" del /F /Q "%SUCCESS_MARKER%"',
@@ -621,27 +672,31 @@ class AppUpdater:
                 bf.write(bat_content)
 
             # ── Launch batch ─────────────────────────────────────────── #
-            if install_writable:
-                subprocess.Popen(
-                    ["cmd.exe", "/C", bat_path],
-                    cwd=install_dir,
-                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
-                    close_fds=True,
-                )
-            else:
-                # Protected install path (Program Files): require elevation for file replacement.
-                rc = ctypes.windll.shell32.ShellExecuteW(
-                    None,
-                    "runas",
-                    "cmd.exe",
-                    f'/C "{bat_path}"',
-                    install_dir,
-                    0,
-                )
-                if int(rc) <= 32:
-                    raise RuntimeError(
-                        "Failed to start elevated updater (UAC denied or unavailable)."
+            try:
+                if install_writable:
+                    subprocess.Popen(
+                        ["cmd.exe", "/C", bat_path],
+                        cwd=install_dir,
+                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
+                        close_fds=True,
                     )
+                else:
+                    # Protected install path (Program Files): require elevation for file replacement.
+                    rc = ctypes.windll.shell32.ShellExecuteW(
+                        None,
+                        "runas",
+                        "cmd.exe",
+                        f'/C "{bat_path}"',
+                        install_dir,
+                        0,
+                    )
+                    if int(rc) <= 32:
+                        raise RuntimeError(
+                            "Failed to start elevated updater (UAC denied or unavailable)."
+                        )
+            except Exception as launch_exc:
+                write_journal(update_root, stage="aborted", error=f"helper launch failed: {launch_exc}")
+                raise
             return True   # caller must immediately call sys.exit(0)
 
         except Exception as exc:

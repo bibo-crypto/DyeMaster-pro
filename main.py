@@ -192,10 +192,13 @@ def main():
         _trace_startup("single-instance lock not acquired; exiting")
         sys.exit(0)
     try:
-        from app.updater import recover_interrupted_update
+        from app.updater import UpdateRecoveryBlocked, recover_interrupted_update
         if recover_interrupted_update():
             _trace_startup("unfinished update recovery launched; exiting")
             return
+    except UpdateRecoveryBlocked as exc:
+        _trace_startup(f"update recovery blocked startup: {exc}")
+        return
     except Exception as exc:
         _trace_startup(f"update recovery check failed: {exc}")
     _restore_pending_database()
