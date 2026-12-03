@@ -41,7 +41,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           choco install innosetup --no-progress -y
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
-          "C:\\Program Files (x86)\\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Install dependencies
         shell: pwsh
         run: |
@@ -64,8 +64,8 @@ jobs:
           cmd /c "call BUILD.bat $releaseTag"
           if ($LASTEXITCODE -ne 0) { throw "BUILD.bat failed with exit code $LASTEXITCODE" }
           $version = $releaseTag -replace '^[vV]', ''
-          $zip = Join-Path $PWD "dist\\DyeMasterPro-$version.zip"
-          $setup = Join-Path $PWD "installer_output\\DyeMasterPro_Setup-$version.exe"
+          $zip = Join-Path $PWD "dist\DyeMasterPro-$version.zip"
+          $setup = Join-Path $PWD "installer_output\DyeMasterPro_Setup-$version.exe"
           if (!(Test-Path $zip)) { throw "Release ZIP missing: $zip" }
           if (!(Test-Path $setup)) { throw "Installer missing: $setup" }
           "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -74,19 +74,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $zip = Join-Path $PWD "dist\\DyeMasterPro-$env:RELEASE_VERSION.zip"
+          $zip = Join-Path $PWD "dist\DyeMasterPro-$env:RELEASE_VERSION.zip"
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead($zip)
           try {
-            $versionEntry = $archive.Entries | Where-Object { $_.FullName -match '(^|/)version\\.txt$' } | Select-Object -First 1
+            $versionEntry = $archive.Entries | Where-Object { $_.FullName -match '(^|/)version\.txt$' } | Select-Object -First 1
             if ($null -eq $versionEntry) { throw "Release ZIP missing version.txt" }
             $reader = New-Object IO.StreamReader($versionEntry.Open())
             try { $actual = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
             if ($actual -ne $env:RELEASE_VERSION) { throw "ZIP version mismatch: $actual vs $env:RELEASE_VERSION" }
-            if (-not ($archive.Entries.FullName -match '(^|/)DyeMasterPro\\.exe$')) { throw "Release ZIP missing executable" }
+            if (-not ($archive.Entries.FullName -match '(^|/)DyeMasterPro\.exe$')) { throw "Release ZIP missing executable" }
           } finally { $archive.Dispose() }
           $installDir = Join-Path $env:RUNNER_TEMP "DyeMasterPro-install-smoke"
-          $setup = Join-Path $PWD "installer_output\\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe"
+          $setup = Join-Path $PWD "installer_output\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe"
           $proc = Start-Process -FilePath $setup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir") -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Silent installer failed with exit code $($proc.ExitCode)" }
           if (!(Test-Path (Join-Path $installDir "DyeMasterPro.exe"))) { throw "Installed executable missing after silent install" }
@@ -103,8 +103,8 @@ jobs:
             throw "Microsoft Defender PowerShell module is unavailable; scan cannot be reported as passed."
           }
           $paths = @(
-            (Join-Path $PWD "dist\\DyeMasterPro"),
-            (Join-Path $PWD "installer_output\\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe")
+            (Join-Path $PWD "dist\DyeMasterPro"),
+            (Join-Path $PWD "installer_output\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe")
           )
           $before = @{}
           Get-MpThreatDetection -ErrorAction SilentlyContinue | ForEach-Object { $before[[string]$_.ThreatID] = $true }
