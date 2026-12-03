@@ -16,7 +16,7 @@ def test_build_script_uses_explicit_release_tag_as_version_source():
     build = (root / "BUILD.bat").read_text(encoding="utf-8")
     assert "Usage: BUILD.bat [tag]" in build
     assert 'set "DYE_MASTER_VERSION=!RELEASE_VERSION!"' in build
-    assert "DyeMasterPro-!RELEASE_VERSION!.zip" in build
+    assert 'set "RELEASE_ZIP=dist\\DyeMasterPro.zip"' in build
     assert "Compress-Archive" in build
     assert "DyeMasterPro.exe" in build
     assert "version.txt" in build
