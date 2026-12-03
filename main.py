@@ -176,6 +176,9 @@ def _mark_update_startup_success():
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         with open(marker, "w", encoding="utf-8") as fh:
             fh.write("ok\n")
+        from app.update_transaction import write_journal
+        update_root = os.path.dirname(marker)
+        write_journal(update_root, stage="confirmed")
     except Exception as exc:
         _trace_startup(f"update success marker failed: {exc}")
 
@@ -188,6 +191,13 @@ def main():
         print("[single-instance] another instance already running; exiting")
         _trace_startup("single-instance lock not acquired; exiting")
         sys.exit(0)
+    try:
+        from app.updater import recover_interrupted_update
+        if recover_interrupted_update():
+            _trace_startup("unfinished update recovery launched; exiting")
+            return
+    except Exception as exc:
+        _trace_startup(f"update recovery check failed: {exc}")
     _restore_pending_database()
 
     try:

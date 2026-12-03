@@ -1,6 +1,7 @@
 import hashlib
 from pathlib import Path
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,4 +104,24 @@ def test_generated_update_batch_retains_rollback_and_startup_handshake(monkeypat
     assert content.index(":ROLLBACK") < content.index(":SUCCESS")
     assert content.index('if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + str(tmp_path)) < content.index(":SUCCESS")
     success_block = content.split(":SUCCESS", 1)[1]
-    assert 'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%"' in success_block
+    assert 'rmdir /S /Q "%BACKUP_DIR%"' not in success_block
+    assert "backup_verified" in content
+    assert "rollback_started" in content
+    assert "_verify_update_tree.ps1" in content
+
+
+def test_update_rejects_insufficient_staging_space(monkeypatch, tmp_path):
+    updater = AppUpdater("1.0.0")
+    monkeypatch.setattr("app.updater.sys.frozen", True, raising=False)
+    monkeypatch.setattr("app.updater.sys.executable", str(tmp_path / "DyeMasterPro.exe"))
+    monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(tmp_path / "user-updates"))
+    monkeypatch.setattr("app.updater._is_dir_writable", lambda path: True)
+    monkeypatch.setattr("app.updater._get_install_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("app.updater.messagebox.showerror", lambda *args, **kwargs: None)
+    monkeypatch.setattr(updater, "_download_file", lambda url, destination, progress_callback=None: Path(destination).write_bytes(b"zip"))
+    monkeypatch.setattr("app.updater.zipfile.is_zipfile", lambda path: True)
+    monkeypatch.setattr("app.updater.AppUpdater._sha256_of_file", lambda path: "digest")
+    monkeypatch.setattr("app.updater.validate_release_zip", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.updater.shutil.disk_usage", lambda path: SimpleNamespace(free=0))
+
+    assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}, "1.0.5") is False

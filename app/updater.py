@@ -29,6 +29,14 @@ import zipfile
 
 import requests
 from app.release import canonical_version, validate_release_zip, version_key
+from app.update_transaction import (
+    PROTECTED_DIRS,
+    PROTECTED_SUFFIXES,
+    TERMINAL_STAGES,
+    begin_journal,
+    read_journal,
+    write_journal,
+)
 from ui.theme_tokens import show_on_top
 
 
@@ -85,6 +93,97 @@ def _clear_pending_restore():
             os.remove(marker)
     except Exception:
         pass
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _write_journal_script(path: str, journal_path: str) -> None:
+    content = f'''param([Parameter(Mandatory=$true)][string]$Stage)
+$journal = {_ps_quote(journal_path)}
+if (!(Test-Path -LiteralPath $journal)) {{ exit 2 }}
+$data = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+$data.stage = $Stage
+$data.updated_at = [DateTime]::UtcNow.ToString("o")
+$tmp = "$journal.tmp"
+$data | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $tmp -Encoding UTF8
+Move-Item -LiteralPath $tmp -Destination $journal -Force
+$log = Join-Path (Join-Path (Split-Path -Parent $journal) 'logs') 'updater.log'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null
+Add-Content -LiteralPath $log -Value ("[" + [DateTime]::UtcNow.ToString("o") + "] stage=" + $Stage)
+'''
+    with open(path, "w", encoding="utf-8", newline="\r\n") as stream:
+        stream.write(content)
+
+
+def _write_verify_script(path: str) -> None:
+    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup)
+function Protected([string]$Relative) {
+  $parts = $Relative -split '[\\/]'
+  foreach ($part in $parts) { if (@('data','backups','logs','exports','settings','userdata','user_data') -contains $part.ToLowerInvariant()) { return $true } }
+  $lower = $Relative.ToLowerInvariant()
+  return $lower.EndsWith('.db') -or $lower.EndsWith('.sqlite') -or $lower.EndsWith('.sqlite3')
+}
+function Manifest([string]$Root) {
+  $result = @{}
+  Get-ChildItem -LiteralPath $Root -File -Recurse | ForEach-Object {
+    $relative = $_.FullName.Substring($Root.Length).TrimStart([char[]]"\\/")
+    if (!(Protected $relative) -and $_.Name -ne '_backup_manifest.json') {
+      $result[$relative.Replace('/','\\').ToLowerInvariant()] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+    }
+  }
+  return $result
+}
+$sourceManifest = Manifest $Source
+$backupManifest = Manifest $Backup
+if ($sourceManifest.Count -ne $backupManifest.Count) { exit 1 }
+foreach ($key in $sourceManifest.Keys) { if (!$backupManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $backupManifest[$key]) { exit 1 } }
+exit 0
+'''
+    with open(path, "w", encoding="utf-8", newline="\r\n") as stream:
+        stream.write(content)
+
+
+def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_script: str, verify_script: str, exe_name: str) -> None:
+    lines = [
+        "@echo off", "setlocal", "",
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage recovery_started',
+        f'robocopy "{backup_dir}" "{install_dir}" /MIR /XD "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
+        'if errorlevel 8 goto RECOVERY_FAILED',
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "{backup_dir}" -Backup "{install_dir}"',
+        'if errorlevel 1 goto RECOVERY_FAILED',
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage rolled_back',
+        f'start "" /D "{install_dir}" "{exe_name}"',
+        'goto CLEANUP', "", ":RECOVERY_FAILED",
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage recovery_failed',
+        ":CLEANUP", "endlocal", "",
+    ]
+    with open(path, "w", encoding="ascii", errors="replace", newline="\r\n") as stream:
+        stream.write("\r\n".join(lines))
+
+
+def recover_interrupted_update() -> bool:
+    """Start idempotent recovery for an unfinished transaction, if one exists."""
+    root = _get_user_update_root()
+    state = read_journal(root)
+    if not state or state.get("stage") in TERMINAL_STAGES:
+        return False
+    marker = os.environ.get("DYEMASTER_UPDATE_SUCCESS_MARKER", "").strip()
+    if marker and os.path.abspath(marker) == os.path.abspath(str(state.get("success_marker", ""))):
+        return False
+    if os.path.isfile(str(state.get("success_marker", ""))):
+        write_journal(root, stage="confirmed")
+        return False
+    recovery_bat = str(state.get("recovery_bat", ""))
+    if not recovery_bat or not os.path.isfile(recovery_bat):
+        return False
+    try:
+        write_journal(root, stage="recovery_requested")
+        subprocess.Popen(["cmd.exe", "/C", recovery_bat], close_fds=True)
+        return True
+    except Exception:
+        return False
 
 
 # ─────────────────────────────────────────────────────────────────────────── #
@@ -355,6 +454,13 @@ class AppUpdater:
                 shutil.rmtree(staging_dir, ignore_errors=True)
                 return False
 
+            required_space = max(os.path.getsize(zip_path) * 3, 16 * 1024 * 1024)
+            if shutil.disk_usage(staging_root).free < required_space:
+                messagebox.showerror("Update Error", "Not enough free disk space to stage this update safely.")
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _clear_pending_restore()
+                return False
+
             try:
                 # Release packages use the canonical executable name even if
                 # an older installation was launched under a legacy name.
@@ -410,12 +516,38 @@ class AppUpdater:
             if os.path.realpath(backup_dir).startswith(os.path.realpath(install_dir) + os.sep):
                 backup_dir = os.path.join(os.path.dirname(install_dir), f".DyeMasterPro_backup_{pid}")
             success_marker = os.path.join(_get_user_update_root(), f"_update_success_{pid}.marker")
+            journal_path = os.path.join(_get_user_update_root(), "_update_transaction.json")
+            journal_script = os.path.join(_get_user_update_root(), "_update_journal.ps1")
+            verify_script = os.path.join(_get_user_update_root(), "_verify_update_tree.ps1")
+            recovery_bat = os.path.join(_get_user_update_root(), f"_{exe_stem}_recovery.bat")
+            _write_journal_script(journal_script, journal_path)
+            _write_verify_script(verify_script)
+            _write_recovery_bat(recovery_bat, install_dir, backup_dir, journal_script, verify_script, exe_name)
+            exclude_file = os.path.join(update_root, "_update_exclude.txt")
+            with open(exclude_file, "w", encoding="ascii", newline="\r\n") as stream:
+                stream.write("\\data\\\r\n\\backups\\\r\n\\logs\\\r\n\\exports\\\r\n\\settings\\\r\n\\userdata\\\r\n\\user_data\\\r\n.db\r\n.sqlite\r\n.sqlite3\r\n")
+            begin_journal(
+                update_root,
+                install_dir=install_dir,
+                backup_dir=backup_dir,
+                version=canonical_version(latest_version),
+                pid=pid,
+                recovery_bat=recovery_bat,
+            )
+            write_journal(
+                update_root,
+                success_marker=success_marker,
+                journal_script=journal_script,
+                verify_script=verify_script,
+                staged_dir=new_exe_dir,
+            )
 
             bat = [
                 "@echo off",
                 "setlocal",
                 f'cd /D "{install_dir}"',
                 f'set "BACKUP_DIR={backup_dir}"',
+                f'set "NEW_BACKUP_DIR={backup_dir}.tmp"',
                 f'set "SUCCESS_MARKER={success_marker}"',
                 "",
                 ":: ── Wait for old process to exit ──────────────────────────",
@@ -429,12 +561,20 @@ class AppUpdater:
                 "ping 127.0.0.1 -n 5 -w 1000 >nul",
                 "",
                 ":: ── Backup the complete current installation ───────────────",
-                'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%"',
-                'robocopy "' + install_dir + '" "%BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "_update_staging" /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage backup_started',
+                'if exist "%NEW_BACKUP_DIR%" rmdir /S /Q "%NEW_BACKUP_DIR%"',
+                'robocopy "' + install_dir + '" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
                 'if errorlevel 8 (echo ERROR: Could not back up current installation.& goto ABORT)',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "{install_dir}" -Backup "%NEW_BACKUP_DIR%"',
+                'if errorlevel 1 (echo ERROR: Backup verification failed.& goto ABORT)',
+                'if exist "%BACKUP_DIR%" move /Y "%BACKUP_DIR%" "%BACKUP_DIR%.previous" >nul',
+                'move /Y "%NEW_BACKUP_DIR%" "%BACKUP_DIR%" >nul',
+                'if errorlevel 1 (echo ERROR: Could not activate verified backup.& goto ABORT)',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage backup_verified',
                 "",
                 ":: ── Copy new files into place ───────────────────────────────",
-                f'xcopy /E /Y /I /Q "{new_exe_dir}\\*" "{install_dir}\\" >nul',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage replacement_started',
+                f'xcopy /E /Y /I /Q "{new_exe_dir}\\*" "{install_dir}\\" /EXCLUDE:"{os.path.join(update_root, "_update_exclude.txt")}" >nul',
                 'if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)',
                 f'if not exist "{exe_name}" (',
                 '  echo ERROR: New exe not found after copy.',
@@ -442,6 +582,7 @@ class AppUpdater:
                 ')',
                 "",
                 ":: ── Launch and wait for main.py startup confirmation ───────",
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage launch_started',
                 'set "DYEMASTER_UPDATE_SUCCESS_MARKER=%SUCCESS_MARKER%"',
                 f'start "" /D "{install_dir}" "{exe_name}"',
                 'set /a ATTEMPTS=0',
@@ -454,12 +595,16 @@ class AppUpdater:
                 "",
                 ":ROLLBACK",
                 'echo Update failed; restoring the previous installation.',
-                'if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + install_dir + '" /MIR /XD "%BACKUP_DIR%" "_update_staging" /R:2 /W:1 /NFL /NDL /NJH /NJS /NP >nul',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage rollback_started',
+                'if exist "%BACKUP_DIR%" robocopy "%BACKUP_DIR%" "' + install_dir + '" /MIR /XD "%BACKUP_DIR%" "_update_staging" "data" "backups" "logs" "exports" "settings" "userdata" "user_data" /XF *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{verify_script}" -Source "%BACKUP_DIR%" -Backup "{install_dir}"',
+                'if errorlevel 1 (echo ERROR: Rollback verification failed.& goto ABORT)',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage rolled_back',
                 'goto CLEANUP',
                 "",
                 ":SUCCESS",
                 'echo Update startup confirmed.',
-                'if exist "%BACKUP_DIR%" rmdir /S /Q "%BACKUP_DIR%"',
+                f'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{journal_script}" -Stage confirmed',
                 "goto CLEANUP",
                 "",
                 ":ABORT",
@@ -521,10 +666,21 @@ class AppUpdater:
         """
         root = os.path.realpath(destination)
         with zipfile.ZipFile(zip_path, "r") as archive:
+            seen = set()
             for member in archive.infolist():
                 name = member.filename.replace("\\", "/")
                 if not name or name.startswith("/") or re.match(r"^[A-Za-z]:/", name):
                     raise ValueError(f"Unsafe ZIP member path: {member.filename!r}")
+                normalized = name.rstrip("/")
+                parts = [part for part in normalized.split("/") if part]
+                if ".." in parts or not normalized:
+                    raise ValueError(f"Unsafe ZIP member path: {member.filename!r}")
+                key = normalized.casefold()
+                if key in seen:
+                    raise ValueError(f"Duplicate ZIP member path: {member.filename!r}")
+                seen.add(key)
+                if any(part.casefold() in PROTECTED_DIRS for part in parts) or os.path.splitext(parts[-1])[1].casefold() in PROTECTED_SUFFIXES:
+                    raise ValueError(f"Protected user-data path in ZIP: {member.filename!r}")
                 mode = (member.external_attr >> 16) & 0o170000
                 if mode == 0o120000:
                     raise ValueError(f"Symlink ZIP member is not allowed: {member.filename!r}")
