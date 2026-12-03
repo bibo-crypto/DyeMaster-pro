@@ -18,6 +18,7 @@ if not defined RELEASE_VERSION (
     for /f "usebackq delims=" %%V in ("version.txt") do if not defined RELEASE_VERSION set "RELEASE_VERSION=%%V"
 )
 if not defined RELEASE_VERSION goto :FAIL_NO_VERSION
+set "DYE_MASTER_VERSION=!RELEASE_VERSION!"
 if /i "!RELEASE_VERSION:~0,1!"=="v" set "RELEASE_VERSION=!RELEASE_VERSION:~1!"
 
 REM Canonicalize and validate the requested release tag before touching version.txt.
@@ -70,6 +71,15 @@ set "RELEASE_ZIP=dist\DyeMasterPro-!RELEASE_VERSION!.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference='Stop'; $zip=(Join-Path (Get-Location) '!RELEASE_ZIP!'); if(Test-Path $zip){Remove-Item $zip -Force}; Compress-Archive -Path (Join-Path (Get-Location) 'dist\DyeMasterPro') -DestinationPath $zip -CompressionLevel Optimal; Add-Type -AssemblyName System.IO.Compression.FileSystem; $a=[IO.Compression.ZipFile]::OpenRead($zip); try { $n=@($a.Entries | ForEach-Object { $_.FullName.Replace('\\','/') }); if(-not ($n -match '(^|/)DyeMasterPro\.exe$')){throw 'ZIP is missing DyeMasterPro.exe'}; if(-not ($n -match '(^|/)version\.txt$')){throw 'ZIP is missing version.txt'}; $v=$a.Entries | Where-Object { $_.FullName -match '(^|/)version\.txt$' } | Select-Object -First 1; $r=New-Object IO.StreamReader($v.Open()); try{$actual=$r.ReadToEnd().Trim()}finally{$r.Dispose()}; if($actual -ne '!RELEASE_VERSION!'){throw ('ZIP version mismatch: '+$actual)} } finally {$a.Dispose()}"
 if errorlevel 1 goto :FAIL_RESTORE
+
+REM Compile the per-user installer when Inno Setup is available.
+where ISCC >nul 2>&1
+if not errorlevel 1 (
+    ISCC installer.iss
+    if errorlevel 1 goto :FAIL_RESTORE
+) else (
+    echo Inno Setup compiler not found; installer build skipped.
+)
 
 copy /Y "!VERSION_BACKUP!" "version.txt" >nul
 if errorlevel 1 goto :FAIL
