@@ -28,7 +28,7 @@ from tkinter import messagebox, ttk
 import zipfile
 
 import requests
-from app.release import canonical_version, validate_payload_version, validate_release_zip, version_key
+from app.release import canonical_version, validate_release_zip, version_key
 from ui.theme_tokens import show_on_top
 
 
@@ -358,7 +358,7 @@ class AppUpdater:
             try:
                 # Release packages use the canonical executable name even if
                 # an older installation was launched under a legacy name.
-                validate_release_zip(zip_path, latest_version, exe_name="DyeMasterPro.exe")
+                validate_release_zip(zip_path, exe_name="DyeMasterPro.exe")
             except (OSError, ValueError, zipfile.BadZipFile) as exc:
                 messagebox.showerror("Update Error", f"Release package validation failed:\n{exc}")
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -393,21 +393,11 @@ class AppUpdater:
 
             new_exe_dir = os.path.dirname(new_exe)   # folder containing new exe
 
-            try:
-                validate_payload_version(new_exe_dir, latest_version)
-            except (OSError, ValueError) as exc:
-                messagebox.showerror("Update Error", f"Release version validation failed:\n{exc}")
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                _clear_pending_restore()
-                return False
-
-            # Write version.txt into staging so bat can deploy it
+            # The GitHub Release tag is the sole version source. Ignore any
+            # version.txt carried by the ZIP and overwrite it before deployment.
             ver_target_in_staging = os.path.join(new_exe_dir, "version.txt")
-            try:
-                with open(ver_target_in_staging, "w", encoding="utf-8") as vf:
-                    vf.write(canonical_version(latest_version) + "\n")
-            except Exception:
-                pass
+            with open(ver_target_in_staging, "w", encoding="utf-8") as vf:
+                vf.write(canonical_version(latest_version) + "\n")
 
             # ── Build the batch updater ──────────────────────────────── #
             # Keep a complete copy of the old installation until the new
@@ -606,7 +596,8 @@ class AppUpdater:
             elif name.endswith(".zip"):
                 score = 0
                 if exe_stem and exe_stem in name: score += 50
-                if any(t in name for t in ("dyemaster", "main")): score += 20
+                if name == "dyemasterpro.zip": score += 100
+                elif any(t in name for t in ("dyemaster", "main")): score += 20
                 zip_candidates.append((score, raw, url))
 
             elif name.endswith(".exe"):

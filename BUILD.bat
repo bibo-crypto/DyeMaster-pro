@@ -5,7 +5,7 @@ REM ========================================
 REM DyeMaster Pro - deterministic release build
 REM Usage: BUILD.bat [tag]
 REM Example: BUILD.bat v1.0.5
-REM Output: dist\DyeMasterPro-1.0.5.zip
+REM Output: dist\DyeMasterPro.zip
 REM ========================================
 
 cd /D "%~dp0"
@@ -27,6 +27,7 @@ if errorlevel 1 goto :FAIL_BAD_VERSION
 set /p RELEASE_VERSION=<"!CANONICAL_VERSION_FILE!"
 del /q "!CANONICAL_VERSION_FILE!" >nul 2>&1
 if not defined RELEASE_VERSION goto :FAIL_BAD_VERSION
+set "DYE_MASTER_VERSION=!RELEASE_VERSION!"
 
 python --version >nul 2>&1
 if errorlevel 1 goto :FAIL_PYTHON
@@ -66,10 +67,19 @@ if not exist "dist\DyeMasterPro\version.txt" goto :FAIL_RESTORE
 findstr /x /c:"!RELEASE_VERSION!" "dist\DyeMasterPro\version.txt" >nul
 if errorlevel 1 goto :FAIL_RESTORE
 
-set "RELEASE_ZIP=dist\DyeMasterPro-!RELEASE_VERSION!.zip"
+set "RELEASE_ZIP=dist\DyeMasterPro.zip"
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference='Stop'; $zip=(Join-Path (Get-Location) '!RELEASE_ZIP!'); if(Test-Path $zip){Remove-Item $zip -Force}; Compress-Archive -Path (Join-Path (Get-Location) 'dist\DyeMasterPro') -DestinationPath $zip -CompressionLevel Optimal; Add-Type -AssemblyName System.IO.Compression.FileSystem; $a=[IO.Compression.ZipFile]::OpenRead($zip); try { $n=@($a.Entries | ForEach-Object { $_.FullName.Replace('\\','/') }); if(-not ($n -match '(^|/)DyeMasterPro\.exe$')){throw 'ZIP is missing DyeMasterPro.exe'}; if(-not ($n -match '(^|/)version\.txt$')){throw 'ZIP is missing version.txt'}; $v=$a.Entries | Where-Object { $_.FullName -match '(^|/)version\.txt$' } | Select-Object -First 1; $r=New-Object IO.StreamReader($v.Open()); try{$actual=$r.ReadToEnd().Trim()}finally{$r.Dispose()}; if($actual -ne '!RELEASE_VERSION!'){throw ('ZIP version mismatch: '+$actual)} } finally {$a.Dispose()}"
+  "$ErrorActionPreference='Stop'; $zip=(Join-Path (Get-Location) '!RELEASE_ZIP!'); if(Test-Path $zip){Remove-Item $zip -Force}; Compress-Archive -Path (Join-Path (Get-Location) 'dist\DyeMasterPro') -DestinationPath $zip -CompressionLevel Optimal; Add-Type -AssemblyName System.IO.Compression.FileSystem; $a=[IO.Compression.ZipFile]::OpenRead($zip); try { $n=@($a.Entries | ForEach-Object { $_.FullName.Replace('\\','/') }); if(-not ($n -match '(^|/)DyeMasterPro\.exe$')){throw 'ZIP is missing DyeMasterPro.exe'} } finally {$a.Dispose()}"
 if errorlevel 1 goto :FAIL_RESTORE
+
+REM Compile the per-user installer when Inno Setup is available.
+where ISCC >nul 2>&1
+if not errorlevel 1 (
+    ISCC installer.iss
+    if errorlevel 1 goto :FAIL_RESTORE
+) else (
+    echo Inno Setup compiler not found; installer build skipped.
+)
 
 copy /Y "!VERSION_BACKUP!" "version.txt" >nul
 if errorlevel 1 goto :FAIL

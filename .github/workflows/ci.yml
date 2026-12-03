@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -26,14 +27,21 @@ jobs:
           name: linux-coverage
           path: coverage.xml
 
-  windows-tests-and-build:
-    name: Windows pytest and release ZIP build
+  windows-tests-build-and-security-scan:
+    name: Windows tests, installer, and Defender scan
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
+          "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Install dependencies
         shell: pwsh
         run: |
@@ -46,40 +54,70 @@ jobs:
         run: python -m compileall -q main.py app ui tests tools
       - name: Run pytest
         run: python -m pytest -q
-      - name: Build tagged release ZIP
+      - name: Build tag-derived release ZIP and installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $releaseTag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v1.0.4" }
           $env:DYE_MASTER_CI = "1"
           $env:DYE_MASTER_SKIP_INSTALL = "1"
-          cmd /c "call BUILD.bat v1.0.4"
+          cmd /c "call BUILD.bat $releaseTag"
           if ($LASTEXITCODE -ne 0) { throw "BUILD.bat failed with exit code $LASTEXITCODE" }
-      - name: Verify packaged files
+          $version = $releaseTag -replace '^[vV]', ''
+          $zip = Join-Path $PWD "dist\DyeMasterPro.zip"
+          $setup = Join-Path $PWD "installer_output\DyeMasterPro_Setup-$version.exe"
+          if (!(Test-Path $zip)) { throw "Release ZIP missing: $zip" }
+          if (!(Test-Path $setup)) { throw "Installer missing: $setup" }
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify tag-derived version in ZIP and installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $dist = Join-Path $PWD "dist\DyeMasterPro"
-          if (!(Test-Path $dist)) { throw "PyInstaller output directory was not created" }
-          if (!(Test-Path (Join-Path $dist "version.txt"))) { throw "version.txt missing from packaged output" }
-          $exe = Get-ChildItem $dist -Filter *.exe -File | Select-Object -First 1
-          if ($null -eq $exe) { throw "No executable found in packaged output" }
-          $zip = Join-Path $PWD "dist\DyeMasterPro-1.0.4.zip"
-          if (!(Test-Path $zip)) { throw "Release ZIP missing: $zip" }
+          $zip = Join-Path $PWD "dist\DyeMasterPro.zip"
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead($zip)
           try {
-            $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
-            if (-not ($names -match '(^|/)DyeMasterPro\.exe$')) { throw "Release ZIP missing executable" }
-            if (-not ($names -match '(^|/)version\.txt$')) { throw "Release ZIP missing version.txt" }
-            $versionEntry = $archive.Entries | Where-Object { $_.FullName -match '(^|/)version\.txt$' } | Select-Object -First 1
-            $reader = New-Object IO.StreamReader($versionEntry.Open())
-            try { $version = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
-            if ($version -ne "1.0.4") { throw "Release ZIP version mismatch: $version" }
+            if (-not ($archive.Entries.FullName -match '(^|/)DyeMasterPro\.exe$')) { throw "Release ZIP missing executable" }
           } finally { $archive.Dispose() }
-          Write-Host "Packaged executable: $($exe.FullName)"
-          Write-Host "Release ZIP: $zip"
-      - name: Upload Windows release ZIP
+          $installDir = Join-Path $env:RUNNER_TEMP "DyeMasterPro-install-smoke"
+          $setup = Join-Path $PWD "installer_output\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe"
+          $proc = Start-Process -FilePath $setup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Silent installer failed with exit code $($proc.ExitCode)" }
+          if (!(Test-Path (Join-Path $installDir "DyeMasterPro.exe"))) { throw "Installed executable missing after silent install" }
+          $uninstaller = Join-Path $installDir "unins000.exe"
+          if (Test-Path $uninstaller) {
+            $un = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+            if ($un.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($un.ExitCode)" }
+          }
+      - name: Scan release payload and installer with Microsoft Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command Start-MpScan -ErrorAction SilentlyContinue)) {
+            throw "Microsoft Defender PowerShell module is unavailable; scan cannot be reported as passed."
+          }
+          $paths = @(
+            (Join-Path $PWD "dist\DyeMasterPro"),
+            (Join-Path $PWD "installer_output\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe")
+          )
+          $before = @{}
+          Get-MpThreatDetection -ErrorAction SilentlyContinue | ForEach-Object { $before[[string]$_.ThreatID] = $true }
+          foreach ($path in $paths) {
+            if (!(Test-Path $path)) { throw "Scan target missing: $path" }
+            Write-Host "Scanning $path"
+            Start-MpScan -ScanType CustomScan -ScanPath $path
+          }
+          $newDetections = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { -not $before.ContainsKey([string]$_.ThreatID) })
+          if ($newDetections.Count -gt 0) {
+            $newDetections | Format-List *
+            throw "Microsoft Defender detected one or more threats in the release output."
+          }
+          Write-Host "Microsoft Defender scan completed without new detections."
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-dyemaster-release
-          path: dist/DyeMasterPro-1.0.4.zip
+          path: |
+            dist/DyeMasterPro.zip
+            installer_output/DyeMasterPro_Setup-*.exe
