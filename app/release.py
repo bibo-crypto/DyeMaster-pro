@@ -7,7 +7,7 @@ from pathlib import Path
 import zipfile
 
 
-RELEASE_ZIP_PREFIX = "DyeMasterPro-"
+RELEASE_ZIP_NAME = "DyeMasterPro.zip"
 _VERSION_RE = re.compile(
     r"^(?:v|V)?(?P<core>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
     r"(?P<suffix>[-+][0-9A-Za-z.-]+)?$"
@@ -53,8 +53,9 @@ def version_key(value: str) -> tuple[int, int, int, tuple]:
 
 
 def release_zip_name(tag: str) -> str:
-    """Return the deterministic ZIP filename used by BUILD.bat and CI."""
-    return f"{RELEASE_ZIP_PREFIX}{canonical_version(tag)}.zip"
+    """Return the stable ZIP filename, independent of release tag."""
+    canonical_version(tag)
+    return RELEASE_ZIP_NAME
 
 
 def read_payload_version(payload_dir: str | Path) -> str:
@@ -83,19 +84,11 @@ def zip_member_names(zip_path: str | Path) -> list[str]:
         return [info.filename.replace("\\", "/").lstrip("./") for info in archive.infolist()]
 
 
-def validate_release_zip(zip_path: str | Path, expected_tag: str, exe_name: str = "DyeMasterPro.exe") -> None:
-    """Validate the complete onedir ZIP contract without extracting it."""
-    expected = canonical_version(expected_tag)
+def validate_release_zip(zip_path: str | Path, exe_name: str = "DyeMasterPro.exe") -> None:
+    """Validate ZIP integrity and required executable, independent of tag/version."""
     names = zip_member_names(zip_path)
     normalized = {name.rstrip("/") for name in names}
-    version_paths = [name for name in normalized if name.endswith("/version.txt") or name == "version.txt"]
     exe_paths = [name for name in normalized if name.endswith("/" + exe_name) or name == exe_name]
     if not exe_paths:
         raise ValueError(f"Release ZIP is missing {exe_name}")
-    if not version_paths:
-        raise ValueError("Release ZIP is missing version.txt")
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        version_name = sorted(version_paths, key=lambda item: (item.count("/"), item))[0]
-        actual = canonical_version(archive.read(version_name).decode("utf-8").strip())
-    if actual != expected:
-        raise ValueError(f"Release tag {expected!r} does not match ZIP version {actual!r}")
+
