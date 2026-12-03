@@ -41,6 +41,7 @@ def test_windows_replacement_rollback_and_locked_file_with_spaces(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows recovery helper")
 def test_windows_interrupted_journal_recovery_request(monkeypatch, tmp_path):
     root = tmp_path / "DyeMaster Pro Updates"
+    root.mkdir()
     recovery = root / "recovery.bat"
     recovery.write_text("@echo off\r\n", encoding="ascii")
     marker = root / "success.marker"
