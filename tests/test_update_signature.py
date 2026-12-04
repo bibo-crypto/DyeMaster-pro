@@ -28,3 +28,20 @@ def test_signed_manifest_rejects_wrong_version():
     manifest = {"schema": 1, "version": "1.2.3", "asset": "DyeMasterPro.zip", "sha256": "a" * 64, "signature": "AA=="}
     with pytest.raises(ValueError):
         signature.verify_update_manifest(manifest, "1.2.4")
+
+
+def test_signing_cli_can_import_project_from_tools_directory():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, str(root / "tools" / "sign_update.py"), "--help"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--zip" in result.stdout

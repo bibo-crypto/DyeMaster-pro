@@ -1,6 +1,10 @@
 """Create a signed update manifest for a release ZIP."""
-import argparse, base64, hashlib, json, os
+import argparse, base64, hashlib, json, os, sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app.update_signature import ASSET_NAME, signed_payload
 from app.release import canonical_version
