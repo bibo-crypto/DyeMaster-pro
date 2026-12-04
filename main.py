@@ -176,6 +176,9 @@ def _mark_update_startup_success():
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         with open(marker, "w", encoding="utf-8") as fh:
             fh.write("ok\n")
+        from app.update_transaction import write_journal
+        update_root = os.path.dirname(marker)
+        write_journal(update_root, stage="confirmed")
     except Exception as exc:
         _trace_startup(f"update success marker failed: {exc}")
 
@@ -188,6 +191,19 @@ def main():
         print("[single-instance] another instance already running; exiting")
         _trace_startup("single-instance lock not acquired; exiting")
         sys.exit(0)
+    try:
+        from app.updater import UpdateRecoveryBlocked, recover_interrupted_update
+        if recover_interrupted_update():
+            _trace_startup("unfinished update recovery launched; exiting")
+            return
+    except UpdateRecoveryBlocked as exc:
+        _trace_startup(f"update recovery blocked startup: {exc}")
+        from app.updater import handle_blocked_recovery
+        if not handle_blocked_recovery(exc):
+            return
+        _trace_startup("failed-update state cleared by the user; continuing startup")
+    except Exception as exc:
+        _trace_startup(f"update recovery check failed: {exc}")
     _restore_pending_database()
 
     try:
@@ -206,6 +222,13 @@ def main():
         # The updater may delete its backup only after both Tk and LoginWindow
         # have initialized successfully; authentication is not required here.
         _mark_update_startup_success()
+        try:
+            # Superseded update backups are removed only on a LATER normal start,
+            # after the newest update is confirmed; the newest verified one is kept.
+            from app.updater import prune_superseded_backups
+            prune_superseded_backups()
+        except Exception as exc:
+            _trace_startup(f"backup pruning skipped: {exc}")
         root.mainloop()
 
         if login_success[0]:
