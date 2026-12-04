@@ -18,6 +18,8 @@ def _run_recovery(tmp_path, *, corrupt_backup=False, remove_backup=False):
     exe = install / "DyeMasterPro.exe"
     exe.write_bytes(b"new-installation")
     (install / "runtime.dll").write_bytes(b"new-runtime")
+    (install / "Runtime Files" / "SubFolder").mkdir(parents=True)
+    (install / "Runtime Files" / "SubFolder" / "MixedCase.DLL").write_bytes(b"new-nested-runtime")
     (install / "data").mkdir()
     database = install / "data" / "dyemasterpro.db"
     database.write_bytes(b"live-database")
@@ -28,6 +30,8 @@ def _run_recovery(tmp_path, *, corrupt_backup=False, remove_backup=False):
     original.mkdir()
     (original / "DyeMasterPro.exe").write_bytes(b"old-installation")
     (original / "runtime.dll").write_bytes(b"old-runtime")
+    (original / "Runtime Files" / "SubFolder").mkdir(parents=True)
+    (original / "Runtime Files" / "SubFolder" / "MixedCase.DLL").write_bytes(b"old-nested-runtime")
     (original / "healthy.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="ascii", newline="")
     backup = updates / "backup"
     create_verified_backup(original, backup)
@@ -65,6 +69,7 @@ def test_actual_recovery_helper_restores_with_spaces_and_preserves_database(tmp_
     assert completed.returncode == 0
     assert (install / "DyeMasterPro.exe").read_bytes() == b"old-installation"
     assert (install / "runtime.dll").read_bytes() == b"old-runtime"
+    assert (install / "Runtime Files" / "SubFolder" / "MixedCase.DLL").read_bytes() == b"old-nested-runtime"
     assert database.read_bytes() == b"live-database"
     assert read_journal(tmp_path / "DyeMaster Pro Updates")["stage"] == "rolled_back"
 
