@@ -71,7 +71,7 @@ def _hold(path: Path, share: str):
     r_esc = str(ready).replace("'", "''")
     script = (f"$f=[IO.File]::Open('{p_esc}','Open','Read','{share}'); "
               f"New-Item -ItemType File -Path '{r_esc}' | Out-Null; Start-Sleep -Seconds 180")
-    proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-InputFormat", "None", "-Command", script],
+    proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     proc._ready_file = ready
     _wait_until(ready.exists, 60, "file lock holder")
@@ -405,14 +405,14 @@ def test_stop_script_ends_only_processes_running_from_the_install_directory(tmp_
     ps_exe = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     inside = s.install / "hung.exe"
     inside.write_bytes(ps_exe.read_bytes())
-    sleeper_args = ["-NoProfile", "-InputFormat", "None", "-Command", "Start-Sleep -Seconds 120"]
+    sleeper_args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 120"]
     inside_proc = subprocess.Popen([str(inside), *sleeper_args],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     outside_proc = subprocess.Popen([str(ps_exe), *sleeper_args],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(1)
-        subprocess.run(["powershell.exe", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-File",
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                         str(s.update_root / "_stop_install_processes.ps1"), "-InstallDir", str(s.install)],
                        stdin=subprocess.DEVNULL, check=True, timeout=120)
         _wait_until(lambda: inside_proc.poll() is not None, 30, "hung process to be stopped")
@@ -429,7 +429,7 @@ def test_verify_script_accepts_python_manifests_with_nested_mixed_case_paths(tmp
     (s.install / "_internal" / "Lib" / "Sub Dir" / "Python312.DLL").write_bytes(b"dll")
     backup = tmp_path / "py-backup"
     create_verified_backup(s.install, backup)
-    verify = ["powershell.exe", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-File",
+    verify = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
               str(s.update_root / "_verify_update_tree.ps1"), "-Source", str(backup), "-Backup", str(s.install),
               "-ManifestPath", str(backup / "_backup_manifest.json"), "-RequireManifest"]
     assert subprocess.run(verify, stdin=subprocess.DEVNULL, timeout=120).returncode == 0
