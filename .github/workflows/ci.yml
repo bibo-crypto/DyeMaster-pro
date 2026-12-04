@@ -53,7 +53,9 @@ jobs:
       - name: Compile source
         run: python -m compileall -q main.py app ui tests tools
       - name: Run pytest
-        run: python -m pytest -q
+        run: python -m pytest -q -m "not windows"
+      - name: Run Windows update integration tests
+        run: python -m pytest -q -m windows
       - name: Build tag-derived release ZIP and installer
         shell: pwsh
         run: |

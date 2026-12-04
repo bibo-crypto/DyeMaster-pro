@@ -62,3 +62,27 @@ def test_release_zip_contract_rejects_missing_executable_independent_of_version(
         zf.write(payload / "version.txt", "DyeMasterPro/version.txt")
     with pytest.raises(ValueError, match="missing DyeMasterPro.exe"):
         validate_release_zip(archive)
+
+
+def test_release_zip_rejects_duplicate_case_or_separator_members(tmp_path):
+    archive = tmp_path / "duplicate.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("DyeMasterPro/DyeMasterPro.exe", b"one")
+        zf.writestr("dyemasterpro\\dyemasterpro.exe", b"two")
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_release_zip(archive)
+
+
+def test_release_zip_rejects_traversal_and_protected_database(tmp_path):
+    traversal = tmp_path / "traversal.zip"
+    with zipfile.ZipFile(traversal, "w") as zf:
+        zf.writestr("../DyeMasterPro.exe", b"bad")
+    with pytest.raises(ValueError, match="unsafe"):
+        validate_release_zip(traversal)
+
+    protected = tmp_path / "protected.zip"
+    with zipfile.ZipFile(protected, "w") as zf:
+        zf.writestr("DyeMasterPro/DyeMasterPro.exe", b"exe")
+        zf.writestr("DyeMasterPro/data/dyemasterpro.db", b"db")
+    with pytest.raises(ValueError, match="protected"):
+        validate_release_zip(protected)
