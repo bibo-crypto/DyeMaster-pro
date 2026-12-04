@@ -97,3 +97,12 @@ def test_windows_locked_executable_is_retried_by_real_backup_command(tmp_path):
         create_verified_backup(install, backup)
         assert verify_backup(backup)
         assert handle.read() == b"locked-old"
+
+def test_generated_windows_manifest_verifier_normalizes_paths_and_reads_json_properties(tmp_path):
+    script = tmp_path / "verify.ps1"
+    _write_verify_script(str(script))
+    content = script.read_text(encoding="utf-8")
+    assert ".Replace('/',[char]92).ToLowerInvariant()" in content
+    assert "$expectedProperties = @($expected.PSObject.Properties)" in content
+    assert "$expectedHash = [string]$property.Value" in content
+    assert "$expected.$key" not in content
