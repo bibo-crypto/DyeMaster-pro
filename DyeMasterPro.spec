@@ -17,6 +17,7 @@ binaries       = []
 hiddenimports  = [
     'app.gui', 'tkinter', '_tkinter',
     'PIL', 'PIL._tkinter_finder',
+    'cryptography.hazmat.primitives.asymmetric.ed25519',
     'xml.etree.ElementTree', 'pickle', 'logging', 'datetime',
 ]
 hiddenimports += collect_submodules('app')
@@ -25,7 +26,7 @@ hiddenimports += collect_submodules('ui')
 # Packages that ship data files / dynamic imports PyInstaller can miss.
 # (pandas / numpy / openpyxl were removed: the code never imports them,
 #  and they added ~100 MB to every build and update download.)
-for pkg in ('PIL', 'reportlab', 'pdfplumber', 'pdfminer', 'pypdfium2', 'cryptography'):
+for pkg in ('PIL', 'reportlab', 'pdfplumber', 'pdfminer', 'pypdfium2'):
     try:
         tmp = collect_all(pkg)
     except Exception as exc:          # package not installed -> skip, don't fail the build

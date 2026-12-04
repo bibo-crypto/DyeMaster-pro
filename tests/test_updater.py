@@ -198,6 +198,5 @@ def test_helper_launch_failure_marks_transaction_aborted(monkeypatch, tmp_path):
         raise OSError("cmd unavailable")
     monkeypatch.setattr("app.updater.subprocess.Popen", fail_launch)
 
-    monkeypatch.setattr("app.updater.verify_update_manifest", lambda manifest, version: "digest")
-    assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest", "update_manifest": {"schema": 1}}, "1.0.5") is False
+    assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}, "1.0.5") is False
     assert read_journal(update_root)["stage"] == "aborted"
