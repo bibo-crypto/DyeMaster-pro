@@ -25,7 +25,7 @@ hiddenimports += collect_submodules('ui')
 # Packages that ship data files / dynamic imports PyInstaller can miss.
 # (pandas / numpy / openpyxl were removed: the code never imports them,
 #  and they added ~100 MB to every build and update download.)
-for pkg in ('PIL', 'reportlab', 'pdfplumber', 'pdfminer', 'pypdfium2'):
+for pkg in ('PIL', 'reportlab', 'pdfplumber', 'pdfminer', 'pypdfium2', 'cryptography'):
     try:
         tmp = collect_all(pkg)
     except Exception as exc:          # package not installed -> skip, don't fail the build

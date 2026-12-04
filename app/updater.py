@@ -29,6 +29,7 @@ import zipfile
 
 import requests
 from app.release import canonical_version, is_protected_member, payload_depth, validate_release_zip, version_key
+from app.update_signature import verify_update_manifest
 from app.update_transaction import (
     JOURNAL_NAME,
     PROTECTED_DIRS,
@@ -699,11 +700,17 @@ class AppUpdater:
             zip_url, ver_url = self._extract_asset_urls(data)
             if not zip_url:
                 return False, self.current_version, "", None
-            payload = {
-                "zip_url": zip_url,
-                "ver_url": ver_url,
-                "zip_sha256": self._find_asset_digest(data, zip_url),
-            }
+            manifest_url = self._find_update_manifest_url(data)
+            if not manifest_url:
+                raise ValueError("Latest release has no signed update-manifest.json; refusing an unsigned update")
+            manifest_response = self._http_get(manifest_url, headers=headers, timeout=15)
+            manifest_response.raise_for_status()
+            manifest = manifest_response.json()
+            signed_digest = verify_update_manifest(manifest, ver)
+            github_digest = self._find_asset_digest(data, zip_url)
+            if github_digest and github_digest.lower() != signed_digest:
+                raise ValueError("Signed update digest does not match GitHub's release asset digest")
+            payload = {"zip_url": zip_url, "ver_url": ver_url, "zip_sha256": signed_digest, "update_manifest": manifest}
             return True, ver, data.get("body", ""), payload
         except Exception as exc:
             print(f"[Updater] get_latest_release: {exc}")
@@ -907,7 +914,14 @@ class AppUpdater:
                 return False
 
             # ── Validate & extract zip ───────────────────────────────── #
-            expected_sha = download_info.get("zip_sha256") if isinstance(download_info, dict) else None
+            manifest = download_info.get("update_manifest") if isinstance(download_info, dict) else None
+            try:
+                expected_sha = verify_update_manifest(manifest, latest_version)
+            except (TypeError, ValueError) as exc:
+                messagebox.showerror("Update Error", f"Update signature verification failed:\n{exc}")
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _clear_pending_restore()
+                return False
             if not expected_sha:
                 messagebox.showerror(
                     "Update Error",
@@ -1180,6 +1194,16 @@ class AppUpdater:
             print(f"[Updater] EXE asset found but ignored (ZIP required): {best_name}")
 
         return zip_url, ver_url
+
+    @staticmethod
+    def _find_update_manifest_url(release_data):
+        """Return the HTTPS download URL for the signed update manifest."""
+        for asset in release_data.get("assets", []):
+            if str(asset.get("name", "")).lower() == "update-manifest.json":
+                url = asset.get("browser_download_url")
+                if url and str(url).lower().startswith("https://"):
+                    return url
+        return None
 
     @staticmethod
     def _find_asset_digest(release_data, zip_url):

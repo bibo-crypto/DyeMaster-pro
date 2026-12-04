@@ -90,8 +90,9 @@ def test_generated_update_batch_retains_rollback_and_startup_handshake(monkeypat
     monkeypatch.setattr("app.updater.subprocess.Popen", lambda args, **kwargs: generated.setdefault("popen", args) or DummyProcess())
     monkeypatch.setattr("app.updater.ctypes.windll", None, raising=False)
 
+    monkeypatch.setattr("app.updater.verify_update_manifest", lambda manifest, version: "digest")
     ok = updater.download_and_install(
-        {"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"},
+        {"zip_url": "https://example.test/update.zip", "zip_sha256": "digest", "update_manifest": {"schema": 1}},
         "1.0.5",
     )
     assert ok is True
@@ -131,7 +132,8 @@ def test_update_rejects_insufficient_staging_space(monkeypatch, tmp_path):
     monkeypatch.setattr("app.updater.validate_release_zip", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.updater.shutil.disk_usage", lambda path: SimpleNamespace(free=0))
 
-    assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}, "1.0.5") is False
+    monkeypatch.setattr("app.updater.verify_update_manifest", lambda manifest, version: "digest")
+    assert updater.download_and_install({"zip_url": "https://example.test/update.zip", "zip_sha256": "digest", "update_manifest": {"schema": 1}}, "1.0.5") is False
 
 
 def test_interrupted_pre_replacement_transaction_is_aborted_without_helper(monkeypatch, tmp_path):

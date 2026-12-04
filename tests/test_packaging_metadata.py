@@ -7,7 +7,7 @@ def test_installer_uses_tag_injected_version_and_per_user_install():
     assert 'GetEnv("DYE_MASTER_VERSION")' in installer
     assert "DefaultDirName={localappdata}" in installer
     assert "PrivilegesRequired=lowest" in installer
-    assert "runasoriginaluser" in installer
+    assert "[Run]" not in installer
     assert 'MyAppVersion "1.0.4"' not in installer
 
 
