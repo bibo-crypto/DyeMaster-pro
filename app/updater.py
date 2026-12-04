@@ -147,9 +147,13 @@ $backupManifest = Manifest $Backup
 if ($ManifestPath) {
   if (Test-Path -LiteralPath $ManifestPath) {
     $expected = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
-    $expectedKeys = @($expected.PSObject.Properties.Name)
-    if ($expectedKeys.Count -ne $sourceManifest.Count) { exit 1 }
-    foreach ($key in $expectedKeys) { if (!$sourceManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $expected.$key) { exit 1 } }
+    $expectedProperties = @($expected.PSObject.Properties)
+    if ($expectedProperties.Count -ne $sourceManifest.Count) { exit 1 }
+    foreach ($property in $expectedProperties) {
+      $key = ([string]$property.Name).Replace('/','\\').ToLowerInvariant()
+      $expectedHash = [string]$property.Value
+      if (!$sourceManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $expectedHash) { exit 1 }
+    }
   } elseif ($RequireManifest) {
     exit 1
   } else {
