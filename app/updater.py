@@ -137,7 +137,7 @@ function Manifest([string]$Root) {
   Get-ChildItem -LiteralPath $Root -File -Recurse | ForEach-Object {
     $relative = $_.FullName.Substring($Root.Length).TrimStart([char[]]"\\/")
     if (!(Protected $relative) -and $_.Name -ne '_backup_manifest.json') {
-      $result[$relative.Replace('/','\\').ToLowerInvariant()] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+      $result[$relative.Replace('/',[char]92).ToLowerInvariant()] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
     }
   }
   return $result
@@ -150,7 +150,7 @@ if ($ManifestPath) {
     $expectedProperties = @($expected.PSObject.Properties)
     if ($expectedProperties.Count -ne $sourceManifest.Count) { exit 1 }
     foreach ($property in $expectedProperties) {
-      $key = ([string]$property.Name).Replace('/','\\').ToLowerInvariant()
+      $key = ([string]$property.Name).Replace('/',[char]92).ToLowerInvariant()
       $expectedHash = [string]$property.Value
       if (!$sourceManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $expectedHash) { exit 1 }
     }
