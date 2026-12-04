@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 
@@ -31,10 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 DEAD_PID = 2 ** 22 + 777
-OLD_APP = "@echo off\r\necho old>>\"%~dp0launch.log\"\r\n"
+OLD_APP = "@echo off\r\necho old>>\"%~dp0launch.log\"\r\nexit\r\n"
 GOOD_NEW_APP = ("@echo off\r\necho new>>\"%~dp0launch.log\"\r\n"
-                "echo ok>\"%DYEMASTER_UPDATE_SUCCESS_MARKER%\"\r\n")
-BAD_NEW_APP = "@echo off\r\necho new-bad>>\"%~dp0launch.log\"\r\n"
+                "echo ok>\"%DYEMASTER_UPDATE_SUCCESS_MARKER%\"\r\nexit\r\n")
+BAD_NEW_APP = "@echo off\r\necho new-bad>>\"%~dp0launch.log\"\r\nexit\r\n"
 DB_BYTES = b"SQLite format 3\x00 live user database - must never change"
 
 
@@ -62,13 +63,28 @@ def _wait_until(predicate, timeout=60.0, message="condition"):
 
 def _hold(path: Path, share: str):
     """Open *path* with a real OS handle (share='Read' denies writers, 'None' denies everyone)."""
-    ready = Path(str(path) + ".held")
-    script = (f"$f=[IO.File]::Open('{path}','Open','Read','{share}'); "
-              f"New-Item -ItemType File -Path '{ready}' | Out-Null; Start-Sleep -Seconds 180")
-    proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-Command", script],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    fd, raw_ready = tempfile.mkstemp(prefix="dm_held_", suffix=".flag")
+    os.close(fd)
+    ready = Path(raw_ready)
+    ready.unlink(missing_ok=True)
+    p_esc = str(path).replace("'", "''")
+    r_esc = str(ready).replace("'", "''")
+    script = (f"$f=[IO.File]::Open('{p_esc}','Open','Read','{share}'); "
+              f"New-Item -ItemType File -Path '{r_esc}' | Out-Null; Start-Sleep -Seconds 180")
+    proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-InputFormat", "None", "-Command", script],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc._ready_file = ready
     _wait_until(ready.exists, 60, "file lock holder")
     return proc
+
+
+def _stop_proc(proc) -> None:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
+    ready = getattr(proc, "_ready_file", None)
+    if ready is not None:
+        ready.unlink(missing_ok=True)
 
 
 class Scenario:
@@ -111,7 +127,7 @@ class Scenario:
     # -- helpers -----------------------------------------------------------
     def prepare(self, **bat_options):
         from app.updater import _prepare_update_transaction
-        options = dict(settle_seconds=0, max_start_attempts=3, max_wait_attempts=5)
+        options = dict(settle_seconds=0, max_start_attempts=15, max_wait_attempts=5)
         options.update(bat_options)
         self.bat = Path(_prepare_update_transaction(
             update_root=str(self.update_root), install_dir=str(self.install), exe_name=self.exe,
@@ -120,9 +136,16 @@ class Scenario:
         return self
 
     def run_bat(self, timeout=240):
-        result = subprocess.run(["cmd.exe", "/C", str(self.bat)], cwd=str(self.base), env=self.env,
-                                capture_output=True, text=True, timeout=timeout)
-        return result
+        # Redirect to a file rather than PIPE so a detached child launched via
+        # `start ""` cannot keep stdout/stderr pipe handles open after exit.
+        log_path = self.base / "_bat_run.log"
+        cmd = ["cmd.exe", "/C", str(self.bat)]
+        with log_path.open("w+", encoding="utf-8", errors="replace") as log_file:
+            result = subprocess.run(cmd, cwd=str(self.base), env=self.env,
+                                    stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
+                                    timeout=timeout)
+        output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        return subprocess.CompletedProcess(cmd, result.returncode, stdout=output, stderr="")
 
     def journal(self):
         path = self.update_root / "_update_transaction.json"
@@ -154,7 +177,7 @@ class Scenario:
                 print("BLOCKED", exc.resettable)
         """)
         result = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), env=self.env,
-                                capture_output=True, text=True, timeout=timeout)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         assert result.returncode == 0, result.stderr
         return result.stdout.strip().splitlines()[-1]
 
@@ -162,9 +185,12 @@ class Scenario:
         """Power-loss simulation: kill the real helper while the new version is being awaited."""
         self.prepare(max_start_attempts=600)
         proc = subprocess.Popen(["cmd.exe", "/C", str(self.bat)], cwd=str(self.base), env=self.env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _wait_until(lambda: self.stage() == "launch_started", 120, "helper to reach launch_started")
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        if proc.poll() is None:
+            proc.kill()
         proc.wait(timeout=30)
         assert self.stage() == "launch_started"
         assert (self.install / "_internal" / "lib" / "core.dll").read_bytes().startswith(b"new-core")
@@ -198,7 +224,7 @@ def test_successful_update_replaces_files_and_keeps_data_and_a_verified_backup(t
 
 
 def test_new_version_that_never_starts_is_rolled_back_and_old_version_relaunched(tmp_path, monkeypatch):
-    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP).prepare()
+    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP).prepare(max_start_attempts=3)
     before = _tree(s.install)
     s.run_bat()
     s.wait_launched("old")
@@ -218,7 +244,7 @@ def test_copy_failure_caused_by_a_locked_file_rolls_back_and_relaunches(tmp_path
     try:
         s.run_bat()
     finally:
-        holder.kill()
+        _stop_proc(holder)
     s.wait_launched("old")
     assert s.stage() == "rolled_back"
     assert _without(_tree(s.install), "launch.log") == _without(before, "launch.log")
@@ -233,7 +259,7 @@ def test_unreadable_file_aborts_before_replacement_without_touching_the_installa
     try:
         s.run_bat()
     finally:
-        holder.kill()
+        _stop_proc(holder)
     s.wait_launched("old")
     assert s.stage() == "aborted"
     assert _without(_tree(s.install), "launch.log") == _without(before, "launch.log")
@@ -344,7 +370,7 @@ def test_locked_file_during_recovery_fails_closed_and_does_not_loop(tmp_path, mo
         assert s.start_application() == "RECOVERY"
         _wait_until(lambda: s.stage() == "recovery_failed", 180, "recovery_failed")
     finally:
-        holder.kill()
+        _stop_proc(holder)
     assert s.journal()["recovery_attempts"] == 1
     for _ in range(3):
         assert s.start_application().startswith("BLOCKED True")
@@ -376,22 +402,24 @@ def test_user_can_clear_a_failed_update_after_reinstalling(tmp_path, monkeypatch
 
 def test_stop_script_ends_only_processes_running_from_the_install_directory(tmp_path, monkeypatch):
     s = Scenario(tmp_path, monkeypatch).prepare()
-    ping = Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE"
+    ps_exe = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     inside = s.install / "hung.exe"
-    inside.write_bytes(ping.read_bytes())
-    inside_proc = subprocess.Popen([str(inside), "-n", "120", "127.0.0.1"], stdout=subprocess.DEVNULL)
-    outside_proc = subprocess.Popen([str(ping), "-n", "120", "127.0.0.1"], stdout=subprocess.DEVNULL)
+    inside.write_bytes(ps_exe.read_bytes())
+    sleeper_args = ["-NoProfile", "-InputFormat", "None", "-Command", "Start-Sleep -Seconds 120"]
+    inside_proc = subprocess.Popen([str(inside), *sleeper_args],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    outside_proc = subprocess.Popen([str(ps_exe), *sleeper_args],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(1)
-        subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+        subprocess.run(["powershell.exe", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-File",
                         str(s.update_root / "_stop_install_processes.ps1"), "-InstallDir", str(s.install)],
-                       check=True, timeout=120)
+                       stdin=subprocess.DEVNULL, check=True, timeout=120)
         _wait_until(lambda: inside_proc.poll() is not None, 30, "hung process to be stopped")
         assert outside_proc.poll() is None, "processes outside the install dir must be left alone"
     finally:
         for p in (inside_proc, outside_proc):
-            if p.poll() is None:
-                p.kill()
+            _stop_proc(p)
 
 
 def test_verify_script_accepts_python_manifests_with_nested_mixed_case_paths(tmp_path, monkeypatch):
@@ -401,9 +429,9 @@ def test_verify_script_accepts_python_manifests_with_nested_mixed_case_paths(tmp
     (s.install / "_internal" / "Lib" / "Sub Dir" / "Python312.DLL").write_bytes(b"dll")
     backup = tmp_path / "py-backup"
     create_verified_backup(s.install, backup)
-    verify = [ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-               str(s.update_root / "_verify_update_tree.ps1"), "-Source", str(backup), "-Backup", str(s.install),
-               "-ManifestPath", str(backup / "_backup_manifest.json"), "-RequireManifest"]
-    assert subprocess.run(verify, timeout=120).returncode == 0
+    verify = ["powershell.exe", "-NoProfile", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-File",
+              str(s.update_root / "_verify_update_tree.ps1"), "-Source", str(backup), "-Backup", str(s.install),
+              "-ManifestPath", str(backup / "_backup_manifest.json"), "-RequireManifest"]
+    assert subprocess.run(verify, stdin=subprocess.DEVNULL, timeout=120).returncode == 0
     (s.install / "_internal" / "lib" / "core.dll").write_bytes(b"tampered")
-    assert subprocess.run(verify, timeout=120).returncode != 0
+    assert subprocess.run(verify, stdin=subprocess.DEVNULL, timeout=120).returncode != 0

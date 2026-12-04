@@ -63,7 +63,8 @@ def _ensure_venv():
         print("Local virtual environment not found. Activate venv\\Scripts\\activate in VSCode.")
 
 
-_ensure_venv()
+if __name__ == "__main__":
+    _ensure_venv()
 
 
 def _configure_tk_env():

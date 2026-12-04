@@ -133,7 +133,7 @@ def _xd(*roots: str) -> str:
 
 _ROBOCOPY_XF = "_backup_manifest.json *.db *.sqlite *.sqlite3"
 _ROBOCOPY_OPTS = "/R:3 /W:2 /NFL /NDL /NJH /NJS /NP"
-_PS = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File"
+_PS = "powershell.exe -NoProfile -InputFormat None -ExecutionPolicy Bypass -File"
 
 
 def _write_journal_script(path: str, journal_path: str) -> None:
@@ -187,7 +187,7 @@ function Protected([string]$Relative) {
 }
 function Manifest([string]$Root) {
   $result = @{}
-  $rootFull = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
+  $rootFull = (Get-Item -LiteralPath (Resolve-Path -LiteralPath $Root).ProviderPath -Force).FullName.TrimEnd('\')
   Get-ChildItem -LiteralPath $rootFull -File -Recurse -Force | ForEach-Object {
     $relative = $_.FullName.Substring($rootFull.Length).TrimStart([char[]]"\/")
     if (!(Protected $relative) -and $_.Name -ne '_backup_manifest.json') {
@@ -264,11 +264,11 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
         'set /a WAITS=0',
         ":WAIT_PID",
         'if "%TARGET_PID%"=="" goto PID_DONE',
-        'tasklist /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul 2>&1',
+        'tasklist /FI "PID eq %TARGET_PID%" <nul 2>nul | find "%TARGET_PID%" >nul 2>&1',
         "if errorlevel 1 goto PID_DONE",
         "set /a WAITS+=1",
         "if %WAITS% GEQ 60 goto PID_DONE",
-        "ping 127.0.0.1 -n 2 -w 1000 >nul",
+        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds 1"',
         "goto WAIT_PID",
         ":PID_DONE",
         jr("recovery_started"),
@@ -278,7 +278,7 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
     lines += [
         f'{_PS} "{_bq(verify_script)}" -Source "{_bq(backup_dir)}" -Backup "{_bq(backup_dir)}" -ManifestPath "{_bq(manifest)}" -RequireManifest',
         'if not "%ERRORLEVEL%"=="0" goto RECOVERY_FAILED',
-        f'robocopy "{_bq(backup_dir)}" "{_bq(install_dir)}" /MIR /XD "{_bq(backup_dir)}" "_update_staging" {_xd(_bq(install_dir), _bq(backup_dir))} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
+        f'robocopy "{_bq(backup_dir)}" "{_bq(install_dir)}" /MIR /IS /IT /XD "{_bq(backup_dir)}" "_update_staging" {_xd(_bq(install_dir), _bq(backup_dir))} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
         "if errorlevel 8 goto RECOVERY_FAILED",
         f'{_PS} "{_bq(verify_script)}" -Source "{_bq(backup_dir)}" -Backup "{_bq(install_dir)}" -ManifestPath "{_bq(manifest)}" -RequireManifest',
         'if not "%ERRORLEVEL%"=="0" goto RECOVERY_FAILED',
@@ -320,6 +320,25 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
     inst, bk = _bq(install_dir), _bq(backup_dir)
     jr = lambda stage: f'{_PS} "{_bq(journal_script)}" -Stage {stage}'
     manifest = f"{bk}\\_backup_manifest.json"
+    exclude_dir = os.path.dirname(exclude_file)
+    exclude_name = os.path.basename(exclude_file)
+    if exclude_dir:
+        copy_lines = [
+            f'pushd "{_bq(exclude_dir)}"',
+            f'xcopy /E /Y /I /Q "{_bq(new_exe_dir)}\\*" "{inst}\\" /EXCLUDE:{_bq(exclude_name)} >nul',
+            "if errorlevel 1 (popd & echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
+            "popd",
+        ]
+    else:
+        copy_lines = [
+            f'xcopy /E /Y /I /Q "{_bq(new_exe_dir)}\\*" "{inst}\\" /EXCLUDE:{_bq(exclude_name)} >nul',
+            "if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
+        ]
+    settle_line = (
+        f'ping 127.0.0.1 -n {int(settle_seconds) + 1} -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds {int(settle_seconds)}"'
+        if int(settle_seconds) > 0
+        else "rem no settle delay"
+    )
     new_exe = _bq(os.path.join(new_exe_dir, exe_name))
     lines = [
         "@echo off", "setlocal EnableExtensions",
@@ -331,14 +350,14 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         "rem -- wait for the old process to exit (bounded) --",
         "set /a WAITS=0",
         ":WAIT",
-        f'tasklist /FI "PID eq {int(pid)}" 2>nul | find "{int(pid)}" >nul 2>&1',
+        f'tasklist /FI "PID eq {int(pid)}" <nul 2>nul | find "{int(pid)}" >nul 2>&1',
         "if errorlevel 1 goto WAIT_DONE",
         "set /a WAITS+=1",
         f"if %WAITS% GEQ {int(max_wait_attempts)} (echo ERROR: the application did not exit.& goto ABORT)",
-        "ping 127.0.0.1 -n 2 -w 1000 >nul",
+        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds 1"',
         "goto WAIT",
         ":WAIT_DONE",
-        f"ping 127.0.0.1 -n {int(settle_seconds) + 1} -w 1000 >nul",
+        settle_line,
         "",
         "rem -- verified backup of the complete current installation --",
         jr("backup_started"),
@@ -361,8 +380,7 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         "rem -- point of no return: the journal MUST say so before any file changes --",
         jr("replacement_started"),
         'if not "%ERRORLEVEL%"=="0" (echo ERROR: transaction journal is not writable.& goto ABORT)',
-        f'xcopy /E /Y /I /Q "{_bq(new_exe_dir)}\\*" "{inst}\\" /EXCLUDE:"{_bq(exclude_file)}" >nul',
-        "if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
+        *copy_lines,
         f'if not exist "{inst}\\{_bq(exe_name)}" (echo ERROR: New exe not found after copy.& goto ROLLBACK)',
         f'fc /b "{new_exe}" "{inst}\\{_bq(exe_name)}" >nul 2>&1',
         "if errorlevel 1 (echo ERROR: New exe was not installed.& goto ROLLBACK)",
@@ -379,7 +397,7 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         'if exist "%SUCCESS_MARKER%" goto SUCCESS',
         "set /a ATTEMPTS+=1",
         f"if %ATTEMPTS% GEQ {int(max_start_attempts)} goto ROLLBACK",
-        "ping 127.0.0.1 -n 2 -w 1000 >nul",
+        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds 1"',
         "goto WAIT_SUCCESS",
         "",
         ":SUCCESS",
@@ -397,7 +415,12 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         f'robocopy "%BACKUP_DIR%" "{inst}" /MIR /XD "%BACKUP_DIR%" "_update_staging" {_xd(inst, "%BACKUP_DIR%")} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
         "if errorlevel 8 (echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
         f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest',
+        'if "%ERRORLEVEL%"=="0" goto ROLLBACK_VERIFIED',
+        f'robocopy "%BACKUP_DIR%" "{inst}" /MIR /IS /IT /XD "%BACKUP_DIR%" "_update_staging" {_xd(inst, "%BACKUP_DIR%")} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
+        "if errorlevel 8 (echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
+        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest',
         'if not "%ERRORLEVEL%"=="0" (echo ERROR: Rollback verification failed.& goto ROLLBACK_FAILED)',
+        ":ROLLBACK_VERIFIED",
         jr("rolled_back"),
     ]
     if pending_restore_marker:
@@ -564,7 +587,7 @@ def recover_interrupted_update() -> bool:
         raise UpdateRecoveryBlocked("Another recovery is already running. Please wait a moment and start the application again.") from exc
     try:
         write_journal(root, stage="recovery_requested", recovery_attempts=attempts)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(["cmd.exe", "/C", recovery_bat, str(os.getpid())], close_fds=True, creationflags=flags,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         set_recovery_lock_owner(root, proc.pid)
@@ -972,7 +995,7 @@ class AppUpdater:
                     helper = subprocess.Popen(
                         ["cmd.exe", "/C", bat_path],
                         cwd=install_dir,
-                        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         close_fds=True,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
