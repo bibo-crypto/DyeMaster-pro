@@ -18,6 +18,8 @@ _COMPARISON_VERSION_RE = re.compile(
     r"(?:\.(?P<patch>0|[1-9]\d*))?"
     r"(?P<suffix>[-+][0-9A-Za-z.-]+)?$"
 )
+_PROTECTED_DIRS = {"data", "backups", "logs", "exports", "settings", "userdata", "user_data"}
+_PROTECTED_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 
 
 def canonical_version(value: str) -> str:
@@ -81,7 +83,29 @@ def validate_payload_version(payload_dir: str | Path, expected_tag: str) -> str:
 def zip_member_names(zip_path: str | Path) -> list[str]:
     """Return normalized ZIP member names for deterministic layout checks."""
     with zipfile.ZipFile(zip_path, "r") as archive:
-        return [info.filename.replace("\\", "/").lstrip("./") for info in archive.infolist()]
+        if archive.testzip() is not None:
+            raise ValueError("Release ZIP contains a corrupt member")
+        names = []
+        seen = set()
+        for info in archive.infolist():
+            raw = info.filename.replace("\\", "/")
+            if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+                raise ValueError(f"Release ZIP contains an unsafe member path: {info.filename!r}")
+            normalized = raw
+            while normalized.startswith("./"):
+                normalized = normalized[2:]
+            normalized = normalized.rstrip("/")
+            parts = [part for part in normalized.split("/") if part]
+            if ".." in parts or not normalized:
+                raise ValueError(f"Release ZIP contains an unsafe member path: {info.filename!r}")
+            if any(part.casefold() in _PROTECTED_DIRS for part in parts) or Path(parts[-1]).suffix.casefold() in _PROTECTED_SUFFIXES:
+                raise ValueError(f"Release ZIP contains a protected user-data member: {info.filename!r}")
+            key = normalized.casefold()
+            if key in seen:
+                raise ValueError(f"Release ZIP contains duplicate member paths: {normalized!r}")
+            seen.add(key)
+            names.append(normalized)
+        return names
 
 
 def validate_release_zip(zip_path: str | Path, exe_name: str = "DyeMasterPro.exe") -> None:
@@ -91,4 +115,3 @@ def validate_release_zip(zip_path: str | Path, exe_name: str = "DyeMasterPro.exe
     exe_paths = [name for name in normalized if name.endswith("/" + exe_name) or name == exe_name]
     if not exe_paths:
         raise ValueError(f"Release ZIP is missing {exe_name}")
-
