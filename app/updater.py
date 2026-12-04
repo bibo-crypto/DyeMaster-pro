@@ -133,7 +133,7 @@ def _xd(*roots: str) -> str:
 
 _ROBOCOPY_XF = "_backup_manifest.json *.db *.sqlite *.sqlite3"
 _ROBOCOPY_OPTS = "/R:3 /W:2 /NFL /NDL /NJH /NJS /NP"
-_PS = "powershell.exe -NoProfile -InputFormat None -ExecutionPolicy Bypass -File"
+_PS = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File"
 
 
 def _write_journal_script(path: str, journal_path: str) -> None:
@@ -268,7 +268,7 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
         "if errorlevel 1 goto PID_DONE",
         "set /a WAITS+=1",
         "if %WAITS% GEQ 60 goto PID_DONE",
-        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds 1"',
+        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1"',
         "goto WAIT_PID",
         ":PID_DONE",
         jr("recovery_started"),
@@ -335,7 +335,7 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
             "if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
         ]
     settle_line = (
-        f'ping 127.0.0.1 -n {int(settle_seconds) + 1} -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds {int(settle_seconds)}"'
+        f'ping 127.0.0.1 -n {int(settle_seconds) + 1} -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds {int(settle_seconds)}"'
         if int(settle_seconds) > 0
         else "rem no settle delay"
     )
@@ -354,7 +354,7 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         "if errorlevel 1 goto WAIT_DONE",
         "set /a WAITS+=1",
         f"if %WAITS% GEQ {int(max_wait_attempts)} (echo ERROR: the application did not exit.& goto ABORT)",
-        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds 1"',
+        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1"',
         "goto WAIT",
         ":WAIT_DONE",
         settle_line,
@@ -397,7 +397,7 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         'if exist "%SUCCESS_MARKER%" goto SUCCESS',
         "set /a ATTEMPTS+=1",
         f"if %ATTEMPTS% GEQ {int(max_start_attempts)} goto ROLLBACK",
-        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -InputFormat None -Command "Start-Sleep -Seconds 1"',
+        'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1"',
         "goto WAIT_SUCCESS",
         "",
         ":SUCCESS",
