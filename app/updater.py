@@ -185,13 +185,26 @@ function Protected([string]$Relative) {
   $lower = $Relative.ToLowerInvariant()
   return $lower.EndsWith('.db') -or $lower.EndsWith('.sqlite') -or $lower.EndsWith('.sqlite3')
 }
+function FileSha256([string]$Path) {
+  $stream = [System.IO.File]::OpenRead($Path)
+  try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+    } finally {
+      $sha.Dispose()
+    }
+  } finally {
+    $stream.Dispose()
+  }
+}
 function Manifest([string]$Root) {
   $result = @{}
   $rootFull = (Get-Item -LiteralPath (Resolve-Path -LiteralPath $Root).ProviderPath -Force).FullName.TrimEnd('\')
   Get-ChildItem -LiteralPath $rootFull -File -Recurse -Force | ForEach-Object {
     $relative = $_.FullName.Substring($rootFull.Length).TrimStart([char[]]"\/")
     if (!(Protected $relative) -and $_.Name -ne '_backup_manifest.json') {
-      $result[(Normalize $relative)] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+      $result[(Normalize $relative)] = FileSha256 $_.FullName
     }
   }
   return $result
