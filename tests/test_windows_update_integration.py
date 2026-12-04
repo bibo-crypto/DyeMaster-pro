@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -39,10 +40,7 @@ def _run_recovery(tmp_path, *, corrupt_backup=False, remove_backup=False):
     if corrupt_backup:
         (backup / "DyeMasterPro.exe").write_bytes(b"corrupt-backup")
     if remove_backup:
-        for path in backup.rglob("*"):
-            if path.is_file():
-                path.unlink()
-        backup.rmdir()
+        shutil.rmtree(backup)
 
     journal = updates / "_update_transaction.json"
     journal_script = updates / "_update_journal.ps1"
@@ -71,7 +69,11 @@ def test_actual_recovery_helper_restores_with_spaces_and_preserves_database(tmp_
     assert (install / "runtime.dll").read_bytes() == b"old-runtime"
     assert (install / "Runtime Files" / "SubFolder" / "MixedCase.DLL").read_bytes() == b"old-nested-runtime"
     assert database.read_bytes() == b"live-database"
-    assert read_journal(tmp_path / "DyeMaster Pro Updates")["stage"] == "rolled_back"
+    state = read_journal(tmp_path / "DyeMaster Pro Updates")
+    assert state["stage"] == "rolled_back", (
+        f"recovery helper output: {completed.stdout!r}; "
+        f"error output: {completed.stderr!r}; journal: {state!r}"
+    )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows cmd.exe and robocopy")
