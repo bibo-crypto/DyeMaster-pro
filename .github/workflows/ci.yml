@@ -10,6 +10,7 @@ jobs:
   linux-tests:
     name: Linux pytest
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,6 +31,8 @@ jobs:
   windows-tests-build-and-security-scan:
     name: Windows tests, installer, and Defender scan
     runs-on: windows-latest
+    # A hung helper/process must fail the job within minutes, never burn an hour.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,9 +55,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dependency installation failed" }
       - name: Compile source
         run: python -m compileall -q main.py app ui tests tools
-      - name: Run pytest
+      - name: Run pytest (cross-platform tests)
         run: python -m pytest -q -m "not windows"
       - name: Run Windows update integration tests
+        timeout-minutes: 12
         run: python -m pytest -q -m windows
       - name: Build tag-derived release ZIP and installer
         shell: pwsh
@@ -82,11 +86,20 @@ jobs:
           try {
             if (-not ($archive.Entries.FullName -match '(^|/)DyeMasterPro\.exe$')) { throw "Release ZIP missing executable" }
           } finally { $archive.Dispose() }
+          $vi = (Get-Item (Join-Path $PWD "dist\DyeMasterPro\DyeMasterPro.exe")).VersionInfo
+          if ($vi.ProductName -ne "DyeMaster Pro" -or -not $vi.FileVersion.StartsWith($env:RELEASE_VERSION.Split("-")[0])) { throw "Executable is missing its Windows version resource (ProductName=$($vi.ProductName), FileVersion=$($vi.FileVersion))" }
           $installDir = Join-Path $env:RUNNER_TEMP "DyeMasterPro-install-smoke"
           $setup = Join-Path $PWD "installer_output\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe"
           $proc = Start-Process -FilePath $setup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir") -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Silent installer failed with exit code $($proc.ExitCode)" }
-          if (!(Test-Path (Join-Path $installDir "DyeMasterPro.exe"))) { throw "Installed executable missing after silent install" }
+          $installedExe = Join-Path $installDir "DyeMasterPro.exe"
+          if (!(Test-Path $installedExe)) { throw "Installed executable missing after silent install" }
+          $app = Start-Process -FilePath $installedExe -WorkingDirectory $installDir -PassThru
+          Start-Sleep -Seconds 8
+          $app.Refresh()
+          if ($app.HasExited) { throw "Installed application exited during startup smoke test (exit code $($app.ExitCode))" }
+          Stop-Process -Id $app.Id -Force
+          Write-Host "Installed application startup smoke test passed."
           $uninstaller = Join-Path $installDir "unins000.exe"
           if (Test-Path $uninstaller) {
             $un = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
@@ -123,3 +136,4 @@ jobs:
           path: |
             dist/DyeMasterPro.zip
             installer_output/DyeMasterPro_Setup-*.exe
+          if-no-files-found: warn

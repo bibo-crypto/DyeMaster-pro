@@ -54,3 +54,6 @@ Thumbs.db
 .vscode/
 .idea/
 pdf_uploads/
+
+# Generated at build time from version.txt
+version_info.txt

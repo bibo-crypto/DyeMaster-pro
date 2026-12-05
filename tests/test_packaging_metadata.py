@@ -40,3 +40,17 @@ def test_packaged_version_resolution_prefers_executable_directory(monkeypatch, t
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "DyeMasterPro.exe"))
     assert config._resolve_version_file_path() == str(version_file)
+
+
+def test_installer_offers_but_does_not_auto_tick_launch_after_install():
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "installer.iss").read_text(encoding="utf-8")
+    run_line = next(line for line in installer.splitlines() if line.startswith("Filename:") and "postinstall" in line)
+    assert "unchecked" in run_line and "skipifsilent" in run_line and "runasoriginaluser" in run_line
+
+
+def test_spec_embeds_a_windows_version_resource_and_keeps_upx_off():
+    root = Path(__file__).resolve().parents[1]
+    spec = (root / "DyeMasterPro.spec").read_text(encoding="utf-8")
+    assert "version=VERSION_RESOURCE" in spec and "make_version_info" in spec
+    assert "upx=True" not in spec and spec.count("upx=False") >= 2

@@ -40,4 +40,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 
 [Run]
 ; Launch as the interactive user; installation does not require elevation.
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; "unchecked": the box is offered but NOT ticked by default.  Starting a brand-new unsigned exe the
+; instant ~1,600 files were written makes it race with the antivirus real-time/cloud scan of those
+; files (Windows then reports "cannot access the specified device, path, or file").
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser unchecked
