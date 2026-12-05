@@ -29,6 +29,7 @@ import zipfile
 
 import requests
 from app.release import canonical_version, is_protected_member, payload_depth, validate_release_zip, version_key
+from app.update_signature import verify_update_manifest
 from app.update_transaction import (
     JOURNAL_NAME,
     PROTECTED_DIRS,
@@ -670,8 +671,15 @@ def handle_blocked_recovery(exc: "UpdateRecoveryBlocked") -> bool:
 
 # ─────────────────────────────────────────────────────────────────────────── #
 
+class UpdateVerificationError(ValueError):
+    """A newer release exists but its signed manifest is missing or invalid."""
+
+
 class AppUpdater:
     def __init__(self, current_version: str = "1.0.0"):
+        # Set when a NEWER release was found but refused because it could not be
+        # verified; lets the UI tell the user instead of looking "up to date".
+        self.last_verification_error = ""
         self.repo_owner      = "bibo-crypto"
         self.repo_name       = "DyeMaster-pro"
         self.current_version = (current_version or "1.0.0").strip()
@@ -689,6 +697,8 @@ class AppUpdater:
         return self._is_newer(ver, self.current_version), ver, notes, payload
 
     def get_latest_release(self):
+        self.last_verification_error = ""
+        ver = ""
         try:
             headers  = {"Accept": "application/vnd.github.v3+json"}
             resp     = self._http_get(self.api_url, headers=headers, timeout=15)
@@ -699,12 +709,28 @@ class AppUpdater:
             zip_url, ver_url = self._extract_asset_urls(data)
             if not zip_url:
                 return False, self.current_version, "", None
-            payload = {
-                "zip_url": zip_url,
-                "ver_url": ver_url,
-                "zip_sha256": self._find_asset_digest(data, zip_url),
-            }
+            try:
+                manifest_url = self._find_update_manifest_url(data)
+                if not manifest_url:
+                    raise UpdateVerificationError("Latest release has no signed update-manifest.json; refusing an unsigned update")
+                manifest_response = self._http_get(manifest_url, headers=headers, timeout=15)
+                manifest_response.raise_for_status()
+                manifest = manifest_response.json()
+                signed_digest = verify_update_manifest(manifest, ver)
+                github_digest = self._find_asset_digest(data, zip_url)
+                if github_digest and github_digest.lower() != signed_digest:
+                    raise UpdateVerificationError("Signed update digest does not match GitHub's release asset digest")
+            except UpdateVerificationError:
+                raise
+            except ValueError as exc:      # bad signature / bad manifest JSON
+                raise UpdateVerificationError(str(exc)) from exc
+            payload = {"zip_url": zip_url, "ver_url": ver_url, "zip_sha256": signed_digest, "update_manifest": manifest}
             return True, ver, data.get("body", ""), payload
+        except UpdateVerificationError as exc:
+            print(f"[Updater] get_latest_release: update refused - {exc}")
+            if ver and self._is_newer(ver, self.current_version):
+                self.last_verification_error = str(exc)
+            return False, self.current_version, "", None
         except Exception as exc:
             print(f"[Updater] get_latest_release: {exc}")
             return False, self.current_version, "", None
@@ -907,7 +933,14 @@ class AppUpdater:
                 return False
 
             # ── Validate & extract zip ───────────────────────────────── #
-            expected_sha = download_info.get("zip_sha256") if isinstance(download_info, dict) else None
+            manifest = download_info.get("update_manifest") if isinstance(download_info, dict) else None
+            try:
+                expected_sha = verify_update_manifest(manifest, latest_version)
+            except (TypeError, ValueError) as exc:
+                messagebox.showerror("Update Error", f"Update signature verification failed:\n{exc}")
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                _clear_pending_restore()
+                return False
             if not expected_sha:
                 messagebox.showerror(
                     "Update Error",
@@ -1180,6 +1213,16 @@ class AppUpdater:
             print(f"[Updater] EXE asset found but ignored (ZIP required): {best_name}")
 
         return zip_url, ver_url
+
+    @staticmethod
+    def _find_update_manifest_url(release_data):
+        """Return the HTTPS download URL for the signed update manifest."""
+        for asset in release_data.get("assets", []):
+            if str(asset.get("name", "")).lower() == "update-manifest.json":
+                url = asset.get("browser_download_url")
+                if url and str(url).lower().startswith("https://"):
+                    return url
+        return None
 
     @staticmethod
     def _find_asset_digest(release_data, zip_url):
