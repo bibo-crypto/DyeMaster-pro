@@ -291,6 +291,7 @@ def _prepare_update(monkeypatch, tmp_path, popen):
     monkeypatch.setattr(updater, "_download_file", lambda url, destination, progress_callback=None: Path(destination).write_bytes(b"zip"))
     monkeypatch.setattr("app.updater.zipfile.is_zipfile", lambda path: True)
     monkeypatch.setattr("app.updater.AppUpdater._sha256_of_file", lambda path: "digest")
+    monkeypatch.setattr("app.updater.verify_update_manifest", lambda manifest, version: "digest")
     monkeypatch.setattr("app.updater.validate_release_zip", lambda *a, **k: None)
     monkeypatch.setattr("app.updater.AppUpdater._safe_extract_zip", lambda zip_path, destination: Path(destination, "DyeMasterPro.exe").write_bytes(b"exe"))
     monkeypatch.setattr("app.updater.AppUpdater._find_exe_in_dir", lambda self, root, exe_name: str(Path(root) / "DyeMasterPro.exe"))
@@ -302,7 +303,7 @@ def _prepare_update(monkeypatch, tmp_path, popen):
     return updater, update_root
 
 
-INFO = {"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}
+INFO = {"zip_url": "https://example.test/update.zip", "zip_sha256": "digest", "update_manifest": {"schema": 1}}
 
 
 def test_database_restore_marker_is_written_only_when_the_helper_is_launched(monkeypatch, tmp_path):
