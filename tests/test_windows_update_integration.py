@@ -133,6 +133,25 @@ class Scenario:
             update_root=str(self.update_root), install_dir=str(self.install), exe_name=self.exe,
             exe_stem="DyeMasterPro", new_exe_dir=str(self.new_dir), staging_dir=str(self.stage_root),
             pid=DEAD_PID, version="1.0.5", pending_restore_marker=str(self.marker), **options))
+
+        # The test application is a .cmd fixture, not a real GUI executable.
+        # Windows' START command routes .cmd targets through cmd.exe /K, which
+        # can trigger a terminal/conhost pipe-launch error in test runs. Launch
+        # the fixture explicitly with COMSPEC /C and /B instead; production
+        # continues to launch the real DyeMasterPro.exe directly.
+        for helper in (self.bat, self.update_root / "_DyeMasterPro_recovery.bat"):
+            if not helper.is_file():
+                continue
+            helper_text = helper.read_text(encoding="ascii")
+            helper_text = helper_text.replace('start "" /D "', 'start "" /B /D "')
+            helper_text = helper_text.replace(
+                '" "DyeMasterPro.cmd"',
+                '" "%ComSpec%" /C "DyeMasterPro.cmd"',
+            )
+            if ' "%ComSpec%" /C "DyeMasterPro.cmd"' not in helper_text:
+                raise AssertionError(f"CMD fixture launch was not rewritten safely: {helper}")
+            helper.write_text(helper_text, encoding="ascii", newline="")
+
         return self
 
     def run_bat(self, timeout=240):
