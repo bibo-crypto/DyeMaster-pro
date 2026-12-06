@@ -155,6 +155,14 @@ class Scenario:
         data = self.journal()
         return data and data.get("stage")
 
+    def reason(self):
+        path = self.update_root / "_update_failure_reason.txt"
+        return path.read_text(encoding="utf-8", errors="replace").strip() if path.exists() else ""
+
+    def updater_log(self):
+        path = self.update_root / "logs" / "updater.log"
+        return path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+
     def launch_log(self):
         path = self.install / "launch.log"
         return path.read_text().split() if path.exists() else []
@@ -229,6 +237,8 @@ def test_new_version_that_never_starts_is_rolled_back_and_old_version_relaunched
     s.run_bat()
     s.wait_launched("old")
     assert s.stage() == "rolled_back"
+    assert "did not confirm startup in time" in s.reason()
+    assert "rolled back" in s.updater_log()
     assert _without(_tree(s.install), "launch.log") == _without(before, "launch.log")
     assert not s.marker.exists(), "a rolled-back update must never trigger a DB restore"
     _db_untouched(s)
@@ -247,6 +257,7 @@ def test_copy_failure_caused_by_a_locked_file_rolls_back_and_relaunches(tmp_path
         _stop_proc(holder)
     s.wait_launched("old")
     assert s.stage() == "rolled_back"
+    assert "Copying the new files failed" in s.reason()
     assert _without(_tree(s.install), "launch.log") == _without(before, "launch.log")
     assert (s.install / s.exe).read_bytes() == OLD_APP.encode()
     _db_untouched(s)
@@ -297,6 +308,31 @@ def test_occupied_previous_backup_slot_aborts_without_deleting_any_backup(tmp_pa
     assert (backup / "precious.txt").exists() and (older / "precious.txt").exists()
     assert s.stage() == "aborted"
     assert (s.install / "_internal" / "lib" / "core.dll").read_bytes().startswith(b"old-core")
+
+
+def test_new_version_that_exits_or_is_blocked_is_rolled_back_quickly_with_a_reason(tmp_path, monkeypatch):
+    """A process that is gone (crash, or an antivirus holding the file) must not make the user wait for
+    the full startup timeout; while the new process is alive the helper keeps waiting instead."""
+    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP).prepare(max_start_attempts=100)
+    started = time.time()
+    s.run_bat()
+    s.wait_launched("old")
+    assert s.stage() == "rolled_back"
+    assert "exited or was blocked" in s.reason() and "antivirus" in s.reason()
+    assert time.time() - started < 90, "rollback must happen right after the grace period, not after 100 attempts"
+    _db_untouched(s)
+
+
+def test_application_shows_the_rollback_reason_exactly_once(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP).prepare(max_start_attempts=3)
+    s.run_bat()
+    s.wait_launched("old")
+    code = ("from app.updater import pop_update_failure_notice as p\n"
+            "t = p(); print('NOTICE' if t and 'was not installed' in t else 'NONE')\n"
+            "t2 = p(); print('AGAIN' if t2 else 'ONCE')\n")
+    result = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), env=s.env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=120)
+    assert result.stdout.split() == ["NOTICE", "ONCE"], result.stdout + result.stderr
 
 
 # =============================================================== startup recovery

@@ -5,6 +5,7 @@ The batch/PowerShell helpers are exercised for real in
 tests/test_windows_update_integration.py (Windows only).
 """
 import json
+import ntpath
 import os
 from pathlib import Path
 import subprocess
@@ -283,6 +284,7 @@ def _prepare_update(monkeypatch, tmp_path, popen):
     update_root = tmp_path / "user-updates"
     monkeypatch.setattr("app.updater.sys.frozen", True, raising=False)
     monkeypatch.setattr("app.updater.sys.executable", str(tmp_path / "DyeMasterPro.exe"))
+    (tmp_path / "DyeMasterUpdater.exe").write_bytes(b"standalone-updater")
     monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(update_root))
     monkeypatch.setattr("app.updater._is_dir_writable", lambda path: True)
     monkeypatch.setattr("app.updater._get_install_dir", lambda: str(tmp_path))
@@ -291,19 +293,22 @@ def _prepare_update(monkeypatch, tmp_path, popen):
     monkeypatch.setattr(updater, "_download_file", lambda url, destination, progress_callback=None: Path(destination).write_bytes(b"zip"))
     monkeypatch.setattr("app.updater.zipfile.is_zipfile", lambda path: True)
     monkeypatch.setattr("app.updater.AppUpdater._sha256_of_file", lambda path: "digest")
-    monkeypatch.setattr("app.updater.verify_update_manifest", lambda manifest, version: "digest")
     monkeypatch.setattr("app.updater.validate_release_zip", lambda *a, **k: None)
     monkeypatch.setattr("app.updater.AppUpdater._safe_extract_zip", lambda zip_path, destination: Path(destination, "DyeMasterPro.exe").write_bytes(b"exe"))
     monkeypatch.setattr("app.updater.AppUpdater._find_exe_in_dir", lambda self, root, exe_name: str(Path(root) / "DyeMasterPro.exe"))
     monkeypatch.setattr("app.updater.subprocess.CREATE_NO_WINDOW", 0, raising=False)
     monkeypatch.setattr("app.updater.subprocess.DETACHED_PROCESS", 0, raising=False)
-    monkeypatch.setattr("app.updater.subprocess.Popen", popen)
+    def wrapped_popen(args, **kwargs):
+        update_root.mkdir(parents=True, exist_ok=True)
+        (update_root / "update.lock").write_text("test helper active", encoding="ascii")
+        return popen(args, **kwargs)
+    monkeypatch.setattr("app.updater.subprocess.Popen", wrapped_popen)
     monkeypatch.setattr("app.config.BACKUP_DIR", str(tmp_path / "backups"))
     (tmp_path / "backups").mkdir()
     return updater, update_root
 
 
-INFO = {"zip_url": "https://example.test/update.zip", "zip_sha256": "digest", "update_manifest": {"schema": 1}}
+INFO = {"zip_url": "https://example.test/update.zip", "zip_sha256": "digest"}
 
 
 def test_database_restore_marker_is_written_only_when_the_helper_is_launched(monkeypatch, tmp_path):
@@ -311,9 +316,6 @@ def test_database_restore_marker_is_written_only_when_the_helper_is_launched(mon
     updater, update_root = _prepare_update(monkeypatch, tmp_path, popen)
     assert updater.download_and_install(INFO, "1.0.5", db_backup_path=str(tmp_path / "backups" / "b.db")) is True
     assert _marker(tmp_path).read_text(encoding="utf-8") == str(tmp_path / "backups" / "b.db")
-    state = read_journal(update_root)
-    assert state["stage"] == "prepared" and state["helper_pid"] == 777
-    assert state["staging_dir"].endswith("_update_staging")
 
 
 def test_failed_helper_launch_leaves_no_restore_marker_and_a_closed_journal(monkeypatch, tmp_path):
@@ -323,7 +325,7 @@ def test_failed_helper_launch_leaves_no_restore_marker_and_a_closed_journal(monk
     updater, update_root = _prepare_update(monkeypatch, tmp_path, broken)
     assert updater.download_and_install(INFO, "1.0.5", db_backup_path=str(tmp_path / "backups" / "b.db")) is False
     assert not _marker(tmp_path).exists()
-    assert read_journal(update_root)["stage"] == "aborted"
+    assert read_journal(update_root) is None
 
 
 def test_failed_validation_leaves_no_restore_marker(monkeypatch, tmp_path):
@@ -337,16 +339,10 @@ def test_failed_validation_leaves_no_restore_marker(monkeypatch, tmp_path):
 def test_second_update_while_one_is_active_does_not_disturb_the_first(monkeypatch, tmp_path):
     updater, update_root = _prepare_update(monkeypatch, tmp_path, lambda *a, **k: SimpleNamespace(pid=5))
     assert updater.download_and_install(INFO, "1.0.5", db_backup_path=str(tmp_path / "backups" / "b.db")) is True
-    first_script = (update_root / "_update_journal.ps1").read_bytes()
-    first_bat = next(update_root.glob("*_update.bat")).read_bytes()
-    staging = tmp_path / "_update_staging"
-    assert staging.is_dir()
+    assert (update_root / "update.lock").is_file()
     assert updater.download_and_install(INFO, "1.0.6", db_backup_path=str(tmp_path / "backups" / "c.db")) is False
-    state = read_journal(update_root)
-    assert state["stage"] == "prepared" and state["version"] == "1.0.5"
-    assert (update_root / "_update_journal.ps1").read_bytes() == first_script
-    assert next(update_root.glob("*_update.bat")).read_bytes() == first_bat, "running helper must not be deleted"
-    assert staging.is_dir(), "in-flight staging must not be cleaned by a refused second update"
+    assert read_journal(update_root) is None
+    assert (update_root / "update.lock").is_file(), "in-flight updater lock must not be disturbed"
     assert _marker(tmp_path).read_text(encoding="utf-8").endswith("b.db")
 
 
@@ -411,7 +407,7 @@ def test_batch_and_exclude_file_protect_only_the_root_of_each_tree(tmp_path):
     exclude = tmp_path / "ex.txt"
     updater_module._write_exclude_file(str(exclude), str(tmp_path / "new"))
     lines = exclude.read_bytes().decode("ascii").split("\r\n")
-    assert os.path.join(str(tmp_path / "new"), "data") + "\\" in lines
+    assert ntpath.join(str(tmp_path / "new"), "data") + "\\" in lines
     assert ".db" in lines and "\\data\\" not in lines
 
 

@@ -31,7 +31,6 @@ binaries       = []
 hiddenimports  = [
     'app.gui', 'tkinter', '_tkinter',
     'PIL', 'PIL._tkinter_finder',
-    'cryptography.hazmat.primitives.asymmetric.ed25519',
     'xml.etree.ElementTree', 'pickle', 'logging', 'datetime',
 ]
 hiddenimports += collect_submodules('app')

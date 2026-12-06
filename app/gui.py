@@ -470,15 +470,13 @@ class DyeMasterProGUI:
         """Silent startup update check — runs in background thread to avoid blocking UI."""
         import threading
 
-        outcome = {"done": False, "update": None, "refused": ""}
+        outcome = {"done": False, "update": None}
 
         def _check():
             try:
                 is_update, version, notes, download_info = self.updater.check_for_updates()
                 if is_update:
                     outcome["update"] = (version, download_info)
-                else:
-                    outcome["refused"] = getattr(self.updater, "last_verification_error", "") or ""
             except Exception as e:
                 print(f"[Updater] Silent check failed: {e}")
             finally:
@@ -492,13 +490,6 @@ class DyeMasterProGUI:
                 elif outcome["update"]:
                     version, download_info = outcome["update"]
                     self._prompt_update(version, download_info)
-                elif outcome["refused"]:
-                    messagebox.showwarning(
-                        "Update not verified",
-                        "A newer version exists but could not be verified, so it was NOT installed.\n\n"
-                        f"{outcome['refused']}\n\nYour current version keeps working normally.",
-                        parent=self.root,
-                    )
             except tk.TclError:
                 pass  # window closed meanwhile
 

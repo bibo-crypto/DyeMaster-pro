@@ -1,0 +1,10 @@
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\backups\
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\data\
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\exports\
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\logs\
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\settings\
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\user_data\
+C:\Users\Test User\AppData\Local\DyeMasterPro\_update_staging\extracted\DyeMasterPro\userdata\
+.db
+.sqlite
+.sqlite3

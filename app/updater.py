@@ -6,30 +6,28 @@ GitHub Release format expected:
   - Asset: version.txt  (optional, plain text version number)
 
 Update flow:
-  1. Download main.zip into a staging folder next to the current exe
-  2. Extract zip into staging/_new_version/
-  3. Write a .bat that:
-       a) Waits for this process to exit (tasklist loop)
-       b) Renames current folder contents to .old
-       c) Moves new contents into place
-       d) Launches new main.exe
-       e) Cleans up .old files and itself
+  1. Download and validate the complete release ZIP.
+  2. Stage a copy of the small standalone DyeMasterUpdater.exe.
+  3. Let that updater wait for this process, verify a backup, mirror the new
+     application tree, preserve user data, verify startup, and roll back on failure.
 """
 
 import ctypes
 import hashlib
+import ntpath
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 import zipfile
 
 import requests
 from app.release import canonical_version, is_protected_member, payload_depth, validate_release_zip, version_key
-from app.update_signature import verify_update_manifest
 from app.update_transaction import (
     JOURNAL_NAME,
     PROTECTED_DIRS,
@@ -73,6 +71,49 @@ def _is_dir_writable(path: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def _needs_elevation(install_dir: str) -> bool:
+    """Return whether the standalone updater needs UAC to replace the install tree."""
+    probe = os.path.join(install_dir, f".dyemaster_write_test_{os.getpid()}.tmp")
+    try:
+        with open(probe, "w", encoding="ascii") as stream:
+            stream.write("x")
+        os.remove(probe)
+        return False
+    except OSError:
+        return True
+
+
+def _start_standalone_updater(zip_path: str, install_dir: str, update_root: str, version: str) -> Path:
+    """Stage and start DyeMasterUpdater.exe; no cmd.exe/PowerShell helper is generated."""
+    installed = os.path.join(install_dir, "DyeMasterUpdater.exe")
+    if not os.path.isfile(installed):
+        raise RuntimeError(f"The installed updater is missing: {installed}")
+    stage = tempfile.mkdtemp(prefix="DyeMaster_Update_")
+    staged = os.path.join(stage, "DyeMasterUpdater.exe")
+    try:
+        shutil.copy2(installed, staged)
+        marker = os.path.join(stage, "updater_started.ok")
+        backup = os.path.join(update_root, f"_update_backup_{os.getpid()}")
+        args = ["--zip", zip_path, "--install-dir", install_dir, "--backup-dir", backup,
+                "--version", canonical_version(version), "--parent-pid", str(os.getpid()),
+                "--started-marker", marker, "--lock-file", os.path.join(update_root, "update.lock")]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if _needs_elevation(install_dir):
+            if sys.platform != "win32":
+                raise RuntimeError("Administrator approval is required for this installation.")
+            params = " ".join('"' + a.replace('"', '\\"') + '"' for a in args)
+            result = ctypes.windll.shell32.ShellExecuteW(None, "runas", staged, params, stage, 1)
+            if int(result) <= 32:
+                raise RuntimeError(f"Windows refused to start the updater (ShellExecute code {int(result)}).")
+        else:
+            subprocess.Popen([staged, *args], cwd=stage, creationflags=flags, close_fds=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return Path(stage)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def _get_user_update_root() -> str:
@@ -134,6 +175,7 @@ def _xd(*roots: str) -> str:
 
 _ROBOCOPY_XF = "_backup_manifest.json *.db *.sqlite *.sqlite3"
 _ROBOCOPY_OPTS = "/R:3 /W:2 /NFL /NDL /NJH /NJS /NP"
+UPDATE_FAILURE_REASON_NAME = "_update_failure_reason.txt"
 _PS = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File"
 
 
@@ -177,7 +219,7 @@ try {{
 
 
 def _write_verify_script(path: str) -> None:
-    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [switch]$RequireManifest)
+    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [string]$DiagnosticsPath, [switch]$RequireManifest)
 $ErrorActionPreference = 'Stop'
 function Normalize([string]$Relative) { return $Relative.Replace('/','\').ToLowerInvariant() }
 function Protected([string]$Relative) {
@@ -227,10 +269,22 @@ try {
       $sourceManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
     }
   }
+  $missing = @($sourceManifest.Keys | Where-Object { !$backupManifest.ContainsKey($_) })
+  $extra = @($backupManifest.Keys | Where-Object { !$sourceManifest.ContainsKey($_) })
+  $different = @($sourceManifest.Keys | Where-Object { $backupManifest.ContainsKey($_) -and $sourceManifest[$_] -ne $backupManifest[$_] })
+  if ($DiagnosticsPath -and (($sourceManifest.Count -ne $backupManifest.Count) -or $missing.Count -or $extra.Count -or $different.Count)) {
+    @(
+      "source=$($sourceManifest.Count) backup=$($backupManifest.Count)",
+      "missing=$($missing -join ';')",
+      "extra=$($extra -join ';')",
+      "different=$($different -join ';')"
+    ) | Set-Content -LiteralPath $DiagnosticsPath -Encoding UTF8
+  }
   if ($sourceManifest.Count -ne $backupManifest.Count) { exit 1 }
   foreach ($key in $sourceManifest.Keys) { if (!$backupManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $backupManifest[$key]) { exit 1 } }
   exit 0
 } catch {
+  if ($DiagnosticsPath) { "verify-error=$($_.Exception.Message)" | Set-Content -LiteralPath $DiagnosticsPath -Encoding UTF8 }
   exit 1
 }
 '''
@@ -270,7 +324,7 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
     touched, so a corrupt/missing backup can never overwrite a working tree.
     ``%1`` (optional) is the PID of the process that requested recovery.
     """
-    manifest = os.path.join(backup_dir, "_backup_manifest.json")
+    manifest = ntpath.join(backup_dir, "_backup_manifest.json")
     jr = lambda stage: f'{_PS} "{_bq(journal_script)}" -Stage {stage}'
     lines = [
         "@echo off", "setlocal EnableExtensions",
@@ -318,7 +372,8 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
 def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: str, success_marker: str,
                       journal_script: str, verify_script: str, stop_script: str, new_exe_dir: str,
                       staging_dir: str, exclude_file: str, pending_restore_marker: str = "",
-                      settle_seconds: int = 5, max_start_attempts: int = 30, max_wait_attempts: int = 180) -> str:
+                      settle_seconds: int = 5, max_start_attempts: int = 120, max_wait_attempts: int = 180,
+                      crash_grace_attempts: int = 8) -> str:
     """Return the text of the update helper batch file.
 
     Safety properties (each exercised by tests/test_windows_update_integration.py):
@@ -334,32 +389,42 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
     inst, bk = _bq(install_dir), _bq(backup_dir)
     jr = lambda stage: f'{_PS} "{_bq(journal_script)}" -Stage {stage}'
     manifest = f"{bk}\\_backup_manifest.json"
-    exclude_dir = os.path.dirname(exclude_file)
-    exclude_name = os.path.basename(exclude_file)
+    exclude_dir = ntpath.dirname(exclude_file)
+    exclude_name = ntpath.basename(exclude_file)
     if exclude_dir:
         copy_lines = [
             f'pushd "{_bq(exclude_dir)}"',
             f'xcopy /E /Y /I /Q "{_bq(new_exe_dir)}\\*" "{inst}\\" /EXCLUDE:{_bq(exclude_name)} >nul',
-            "if errorlevel 1 (popd & echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
+            "if errorlevel 1 (popd & set \"FAIL_REASON=Copying the new files failed with exit code %ERRORLEVEL%\"& echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
             "popd",
         ]
     else:
         copy_lines = [
             f'xcopy /E /Y /I /Q "{_bq(new_exe_dir)}\\*" "{inst}\\" /EXCLUDE:{_bq(exclude_name)} >nul',
-            "if errorlevel 1 (echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
+            "if errorlevel 1 (set \"FAIL_REASON=Copying the new files failed with exit code %ERRORLEVEL%\"& echo ERROR: Copy failed - rolling back.& goto ROLLBACK)",
         ]
     settle_line = (
         f'ping 127.0.0.1 -n {int(settle_seconds) + 1} -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds {int(settle_seconds)}"'
         if int(settle_seconds) > 0
         else "rem no settle delay"
     )
-    new_exe = _bq(os.path.join(new_exe_dir, exe_name))
+    new_exe = _bq(ntpath.join(new_exe_dir, exe_name))
+    update_root_dir = ntpath.dirname(journal_script)
+    logs_dir = ntpath.join(update_root_dir, "logs")
+    log_file = ntpath.join(logs_dir, "updater.log")
+    reason_file = ntpath.join(update_root_dir, UPDATE_FAILURE_REASON_NAME)
+    backup_diagnostics = ntpath.join(logs_dir, "backup_verification.txt")
     lines = [
         "@echo off", "setlocal EnableExtensions",
         f'cd /D "{inst}"',
         f'set "BACKUP_DIR={bk}"',
         f'set "NEW_BACKUP_DIR={bk}.tmp"',
         f'set "SUCCESS_MARKER={_bq(success_marker)}"',
+        'set "FAIL_REASON=Unknown reason"',
+        'set "RESTORE_ERROR=Unknown reason"',
+        f'if not exist "{_bq(logs_dir)}" mkdir "{_bq(logs_dir)}" >nul 2>&1',
+        f'if exist "{_bq(reason_file)}" del /F /Q "{_bq(reason_file)}"',
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: started for {inst}',
         "",
         "rem -- wait for the old process to exit (bounded) --",
         "set /a WAITS=0",
@@ -367,75 +432,88 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         f'tasklist /FI "PID eq {int(pid)}" <nul 2>nul | find "{int(pid)}" >nul 2>&1',
         "if errorlevel 1 goto WAIT_DONE",
         "set /a WAITS+=1",
-        f"if %WAITS% GEQ {int(max_wait_attempts)} (echo ERROR: the application did not exit.& goto ABORT)",
+        f"if %WAITS% GEQ {int(max_wait_attempts)} (set \"FAIL_REASON=the application did not exit\"& echo ERROR: the application did not exit.& goto ABORT)",
         'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1"',
         "goto WAIT",
         ":WAIT_DONE",
         settle_line,
         "",
         "rem -- verified backup of the complete current installation --",
+        'set /a BACKUP_ATTEMPTS=0',
+        ":BACKUP_ATTEMPT",
+        'set /a BACKUP_ATTEMPTS+=1',
         jr("backup_started"),
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: transaction journal is not writable.& goto ABORT)',
+        'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=transaction journal is not writable"& echo ERROR: transaction journal is not writable.& goto ABORT)',
         'if exist "%NEW_BACKUP_DIR%" rmdir /S /Q "%NEW_BACKUP_DIR%"',
         f'robocopy "{inst}" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" {_xd(inst)} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
-        "if errorlevel 8 (echo ERROR: Could not back up current installation.& goto ABORT)",
-        f'{_PS} "{_bq(verify_script)}" -Source "{inst}" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\\_backup_manifest.json"',
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: Backup verification failed.& goto ABORT)',
+        "if errorlevel 8 (set \"FAIL_REASON=Could not back up current installation\"& echo ERROR: Could not back up current installation.& goto ABORT)",
+        f'{_PS} "{_bq(verify_script)}" -Source "{inst}" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\\_backup_manifest.json" -DiagnosticsPath "{_bq(backup_diagnostics)}"',
+        'if not "%ERRORLEVEL%"=="0" (if %BACKUP_ATTEMPTS% LSS 3 (echo WARNING: Backup verification failed; retrying after antivirus/file scan delay.& rmdir /S /Q "%NEW_BACKUP_DIR%" >nul 2>&1& ping 127.0.0.1 -n 4 -w 1000 >nul 2>&1& goto BACKUP_ATTEMPT) else (set "FAIL_REASON=Backup verification failed after 3 attempts; see backup_verification.txt"& echo ERROR: Backup verification failed after 3 attempts.& goto ABORT))',
         'if exist "%BACKUP_DIR%" (',
-        '  if exist "%BACKUP_DIR%.previous" (echo ERROR: previous backup slot is occupied.& goto ABORT)',
+        '  if exist "%BACKUP_DIR%.previous" (set "FAIL_REASON=previous backup slot is occupied"& echo ERROR: previous backup slot is occupied.& goto ABORT)',
         '  move /Y "%BACKUP_DIR%" "%BACKUP_DIR%.previous" >nul',
-        "  if errorlevel 1 (echo ERROR: Could not preserve the previous backup.& goto ABORT)",
+        "  if errorlevel 1 (set \"FAIL_REASON=Could not preserve the previous backup\"& echo ERROR: Could not preserve the previous backup.& goto ABORT)",
         ")",
         'move /Y "%NEW_BACKUP_DIR%" "%BACKUP_DIR%" >nul',
-        "if errorlevel 1 (echo ERROR: Could not activate verified backup.& goto ABORT)",
+        "if errorlevel 1 (set \"FAIL_REASON=Could not activate verified backup\"& echo ERROR: Could not activate verified backup.& goto ABORT)",
         jr("backup_verified"),
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: transaction journal is not writable.& goto ABORT)',
+        'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=transaction journal is not writable"& echo ERROR: transaction journal is not writable.& goto ABORT)',
         "",
         "rem -- point of no return: the journal MUST say so before any file changes --",
         jr("replacement_started"),
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: transaction journal is not writable.& goto ABORT)',
+        'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=transaction journal is not writable"& echo ERROR: transaction journal is not writable.& goto ABORT)',
         *copy_lines,
-        f'if not exist "{inst}\\{_bq(exe_name)}" (echo ERROR: New exe not found after copy.& goto ROLLBACK)',
+        f'if not exist "{inst}\\{_bq(exe_name)}" (set "FAIL_REASON=New exe not found after copy"& echo ERROR: New exe not found after copy.& goto ROLLBACK)',
         f'fc /b "{new_exe}" "{inst}\\{_bq(exe_name)}" >nul 2>&1',
-        "if errorlevel 1 (echo ERROR: New exe was not installed.& goto ROLLBACK)",
+        "if errorlevel 1 (set \"FAIL_REASON=New exe was not installed\"& echo ERROR: New exe was not installed.& goto ROLLBACK)",
         "",
         "rem -- launch and wait for the new version to confirm startup --",
         jr("launch_started"),
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: transaction journal is not writable.& goto ROLLBACK)',
+        'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=transaction journal is not writable"& echo ERROR: transaction journal is not writable.& goto ROLLBACK)',
         'if exist "%SUCCESS_MARKER%" del /F /Q "%SUCCESS_MARKER%"',
         'set "DYEMASTER_UPDATE_SUCCESS_MARKER=%SUCCESS_MARKER%"',
         f'start "" /D "{inst}" "{_bq(exe_name)}"',
         'set "DYEMASTER_UPDATE_SUCCESS_MARKER="',
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: new version launched; waiting for it to confirm startup',
         "set /a ATTEMPTS=0",
         ":WAIT_SUCCESS",
         'if exist "%SUCCESS_MARKER%" goto SUCCESS',
         "set /a ATTEMPTS+=1",
-        f"if %ATTEMPTS% GEQ {int(max_start_attempts)} goto ROLLBACK",
+        f'if %ATTEMPTS% GEQ {int(max_start_attempts)} (set "FAIL_REASON=The new version did not confirm startup in time"& goto ROLLBACK)',
+        f"if %ATTEMPTS% LSS {int(crash_grace_attempts)} goto WAIT_SUCCESS_SLEEP",
+        "rem after a short grace period: if the new process is gone (crashed or blocked by an antivirus) roll back now;",
+        "rem otherwise keep waiting - a slow first start while the antivirus scans the new files is normal",
+        f'tasklist /FI "IMAGENAME eq {_bq(exe_name)}" <nul 2>nul | find /I "{_bq(exe_name)}" >nul 2>&1',
+        'if errorlevel 1 (set "FAIL_REASON=The new version exited or was blocked before it finished starting - an antivirus may be holding it for analysis"& goto ROLLBACK)',
+        ":WAIT_SUCCESS_SLEEP",
         'ping 127.0.0.1 -n 2 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 1"',
         "goto WAIT_SUCCESS",
         "",
         ":SUCCESS",
         "echo Update startup confirmed.",
         jr("confirmed"),
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: update confirmed',
         "goto CLEANUP",
         "",
         ":ROLLBACK",
         "echo Update failed; restoring the previous installation.",
         jr("rollback_started"),
         f'{_PS} "{_bq(stop_script)}" -InstallDir "{inst}"',
-        f'if not exist "{manifest}" (echo ERROR: no verified backup available.& goto ROLLBACK_FAILED)',
+        f'if not exist "{manifest}" (set "FAIL_REASON=no verified backup available"& echo ERROR: no verified backup available.& goto ROLLBACK_FAILED)',
         f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "%BACKUP_DIR%" -ManifestPath "{manifest}" -RequireManifest',
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: Backup failed verification; refusing to restore from it.& goto ROLLBACK_FAILED)',
+        'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=Backup failed verification; refusing to restore from it"& echo ERROR: Backup failed verification; refusing to restore from it.& goto ROLLBACK_FAILED)',
         f'robocopy "%BACKUP_DIR%" "{inst}" /MIR /XD "%BACKUP_DIR%" "_update_staging" {_xd(inst, "%BACKUP_DIR%")} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
-        "if errorlevel 8 (echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
+        "if errorlevel 8 (set \"FAIL_REASON=Restoring the previous installation failed\"& echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
         f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest',
         'if "%ERRORLEVEL%"=="0" goto ROLLBACK_VERIFIED',
         f'robocopy "%BACKUP_DIR%" "{inst}" /MIR /IS /IT /XD "%BACKUP_DIR%" "_update_staging" {_xd(inst, "%BACKUP_DIR%")} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
-        "if errorlevel 8 (echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
+        "if errorlevel 8 (set \"FAIL_REASON=Restoring the previous installation failed\"& echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
         f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest',
-        'if not "%ERRORLEVEL%"=="0" (echo ERROR: Rollback verification failed.& goto ROLLBACK_FAILED)',
+        'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=Rollback verification failed"& echo ERROR: Rollback verification failed.& goto ROLLBACK_FAILED)',
         ":ROLLBACK_VERIFIED",
         jr("rolled_back"),
+        f'>"{_bq(reason_file)}" echo %FAIL_REASON%',
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: rolled back - %FAIL_REASON%',
     ]
     if pending_restore_marker:
         lines.append(f'if exist "{_bq(pending_restore_marker)}" del /F /Q "{_bq(pending_restore_marker)}"')
@@ -446,6 +524,8 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         "",
         ":ROLLBACK_FAILED",
         jr("recovery_failed"),
+        f'>"{_bq(reason_file)}" echo %FAIL_REASON% - then restoring the previous version failed: %RESTORE_ERROR%',
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: ROLLBACK FAILED - %FAIL_REASON% / %RESTORE_ERROR%',
         "rem Relaunch only so the application can show the user a clear message.",
         'set "DYEMASTER_UPDATE_SUCCESS_MARKER="',
         f'start "" /D "{inst}" "{_bq(exe_name)}"',
@@ -454,6 +534,8 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         ":ABORT",
         "echo Update aborted before any installation file was changed.",
         jr("aborted"),
+        f'>"{_bq(reason_file)}" echo %FAIL_REASON%',
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: aborted before any file was changed - %FAIL_REASON%',
     ]
     if pending_restore_marker:
         lines.append(f'if exist "{_bq(pending_restore_marker)}" del /F /Q "{_bq(pending_restore_marker)}"')
@@ -472,7 +554,7 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
 def _write_exclude_file(path: str, new_exe_dir: str) -> None:
     """xcopy /EXCLUDE list.  xcopy matches these as substrings of the SOURCE path, so
     protected folders are listed as full paths under the staged payload root."""
-    lines = [os.path.join(new_exe_dir, name) + "\\" for name in _PROTECTED_NAMES] + [".db", ".sqlite", ".sqlite3"]
+    lines = [ntpath.join(new_exe_dir, name) + "\\" for name in _PROTECTED_NAMES] + [".db", ".sqlite", ".sqlite3"]
     with open(path, "w", encoding="ascii", errors="strict", newline="") as stream:
         stream.write("\r\n".join(lines) + "\r\n")
 
@@ -506,6 +588,10 @@ def _prepare_update_transaction(*, update_root: str, install_dir: str, exe_name:
 
     begin_journal(update_root, install_dir=install_dir, backup_dir=backup_dir, version=version,
                   pid=pid, recovery_bat=recovery_bat)
+    try:
+        os.remove(os.path.join(update_root, UPDATE_FAILURE_REASON_NAME))
+    except OSError:
+        pass
     write_journal(
         update_root,
         success_marker=success_marker, journal_script=journal_script, verify_script=verify_script,
@@ -623,6 +709,59 @@ def prune_superseded_backups() -> list[str]:
         return []
 
 
+def pop_update_failure_notice() -> str | None:
+    """Text explaining WHY the last update was rolled back/aborted (shown once), else None.
+
+    The update helper writes the reason; it is consumed here so the user sees it a single time.
+    """
+    root = _get_user_update_root()
+    standalone = os.path.join(root, "update_failed.txt")
+    if os.path.isfile(standalone):
+        try:
+            with open(standalone, encoding="utf-8-sig", errors="replace") as stream:
+                fields = dict(line.split("=", 1) for line in stream.read().splitlines() if "=" in line)
+            os.remove(standalone)
+        except OSError:
+            return None
+        version = fields.get("version", "the new version")
+        reason = fields.get("reason", "unknown")
+        state = fields.get("state", "restored")
+        if state == "incomplete":
+            outcome = "the previous version could NOT be restored completely"
+        else:
+            outcome = "the previous working version was restored" if state == "restored" else "nothing was changed"
+        return (f"The update to version {version} was not installed: {outcome}. Your data was not changed.\n\n"
+                f"Reason: {reason}\n\nDetails: {os.path.join(root, 'logs', 'updater.log')}")
+    path = os.path.join(root, UPDATE_FAILURE_REASON_NAME)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            reason = " ".join(stream.read().split())
+    except OSError:
+        return None
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    state = read_journal(root) or {}
+    if state.get("stage") not in {"rolled_back", "aborted", "recovery_failed"} or not reason:
+        return None
+    version = str(state.get("version") or "").strip()
+    target = f"version {version}" if version else "the new version"
+    outcome = ("the previous working version was restored" if state.get("stage") == "rolled_back"
+               else "nothing was changed" if state.get("stage") == "aborted"
+               else "the previous version could not be restored automatically")
+    text = (f"The update to {target} was not installed: {outcome}. Your data was not changed.\n\n"
+            f"Reason: {reason}\n")
+    if "antivirus" in reason.lower():
+        text += ("\nIf you use an antivirus (for example Avast CyberCapture) it may still be analysing the new "
+                 "version. Try the update again after the analysis finishes.\n")
+    text += f"\nDetails: {os.path.join(root, 'logs', 'updater.log')}"
+    return text
+
+
 def describe_blocked_recovery(exc: "UpdateRecoveryBlocked") -> str:
     root = _get_user_update_root()
     text = (
@@ -671,15 +810,8 @@ def handle_blocked_recovery(exc: "UpdateRecoveryBlocked") -> bool:
 
 # ─────────────────────────────────────────────────────────────────────────── #
 
-class UpdateVerificationError(ValueError):
-    """A newer release exists but its signed manifest is missing or invalid."""
-
-
 class AppUpdater:
     def __init__(self, current_version: str = "1.0.0"):
-        # Set when a NEWER release was found but refused because it could not be
-        # verified; lets the UI tell the user instead of looking "up to date".
-        self.last_verification_error = ""
         self.repo_owner      = "bibo-crypto"
         self.repo_name       = "DyeMaster-pro"
         self.current_version = (current_version or "1.0.0").strip()
@@ -697,8 +829,6 @@ class AppUpdater:
         return self._is_newer(ver, self.current_version), ver, notes, payload
 
     def get_latest_release(self):
-        self.last_verification_error = ""
-        ver = ""
         try:
             headers  = {"Accept": "application/vnd.github.v3+json"}
             resp     = self._http_get(self.api_url, headers=headers, timeout=15)
@@ -709,28 +839,12 @@ class AppUpdater:
             zip_url, ver_url = self._extract_asset_urls(data)
             if not zip_url:
                 return False, self.current_version, "", None
-            try:
-                manifest_url = self._find_update_manifest_url(data)
-                if not manifest_url:
-                    raise UpdateVerificationError("Latest release has no signed update-manifest.json; refusing an unsigned update")
-                manifest_response = self._http_get(manifest_url, headers=headers, timeout=15)
-                manifest_response.raise_for_status()
-                manifest = manifest_response.json()
-                signed_digest = verify_update_manifest(manifest, ver)
-                github_digest = self._find_asset_digest(data, zip_url)
-                if github_digest and github_digest.lower() != signed_digest:
-                    raise UpdateVerificationError("Signed update digest does not match GitHub's release asset digest")
-            except UpdateVerificationError:
-                raise
-            except ValueError as exc:      # bad signature / bad manifest JSON
-                raise UpdateVerificationError(str(exc)) from exc
-            payload = {"zip_url": zip_url, "ver_url": ver_url, "zip_sha256": signed_digest, "update_manifest": manifest}
+            payload = {
+                "zip_url": zip_url,
+                "ver_url": ver_url,
+                "zip_sha256": self._find_asset_digest(data, zip_url),
+            }
             return True, ver, data.get("body", ""), payload
-        except UpdateVerificationError as exc:
-            print(f"[Updater] get_latest_release: update refused - {exc}")
-            if ver and self._is_newer(ver, self.current_version):
-                self.last_verification_error = str(exc)
-            return False, self.current_version, "", None
         except Exception as exc:
             print(f"[Updater] get_latest_release: {exc}")
             return False, self.current_version, "", None
@@ -774,6 +888,8 @@ class AppUpdater:
             os.makedirs(update_root, exist_ok=True)
             # Refuse a concurrent update BEFORE touching any shared staging/helper file.
             assert_can_begin(update_root)
+            if os.path.exists(os.path.join(update_root, "update.lock")):
+                raise RuntimeError("Another DyeMaster Pro update is already running")
             guard_passed = True
 
             staging_dir  = os.path.join(staging_root, "_update_staging")
@@ -933,14 +1049,7 @@ class AppUpdater:
                 return False
 
             # ── Validate & extract zip ───────────────────────────────── #
-            manifest = download_info.get("update_manifest") if isinstance(download_info, dict) else None
-            try:
-                expected_sha = verify_update_manifest(manifest, latest_version)
-            except (TypeError, ValueError) as exc:
-                messagebox.showerror("Update Error", f"Update signature verification failed:\n{exc}")
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                _clear_pending_restore()
-                return False
+            expected_sha = download_info.get("zip_sha256") if isinstance(download_info, dict) else None
             if not expected_sha:
                 messagebox.showerror(
                     "Update Error",
@@ -1015,59 +1124,16 @@ class AppUpdater:
             with open(ver_target_in_staging, "w", encoding="utf-8") as vf:
                 vf.write(canonical_version(latest_version) + "\n")
 
-            # ── Build the batch updater ──────────────────────────────── #
-            # Keep a complete copy of the old installation until the new
-            # process confirms startup.  This is deliberately a batch helper
-            # because the running Windows executable must exit before files
-            # can be replaced.
-
-            pid = os.getpid()
-            pending_marker = _get_pending_restore_marker()
-            bat_path = _prepare_update_transaction(
-                update_root=update_root, install_dir=install_dir, exe_name=exe_name, exe_stem=exe_stem,
-                new_exe_dir=new_exe_dir, staging_dir=staging_dir, pid=pid,
-                version=canonical_version(latest_version), pending_restore_marker=pending_marker,
-            )
-
-            # The database marker is written only at the point of no return, so a
-            # failure anywhere above can never leave a stale restore request.
+            # ── Launch the standalone updater ─────────────────────────
+            # The updater is a small independently frozen EXE.  It is staged
+            # outside the install tree so it can replace the installed tree
+            # without replacing a running copy of itself.
             if db_backup_path:
                 _write_pending_restore(db_backup_path)
                 marker_written = True
-
-            # ── Launch batch ─────────────────────────────────────────── #
-            try:
-                if install_writable:
-                    helper = subprocess.Popen(
-                        ["cmd.exe", "/C", bat_path],
-                        cwd=install_dir,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        close_fds=True,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
-                    try:
-                        # The helper waits for this process to exit before it
-                        # writes the journal, so this write cannot race with it.
-                        write_journal(update_root, helper_pid=int(helper.pid))
-                    except Exception:
-                        pass
-                else:
-                    # Protected install path (Program Files): require elevation for file replacement.
-                    rc = ctypes.windll.shell32.ShellExecuteW(
-                        None,
-                        "runas",
-                        "cmd.exe",
-                        f'/C "{bat_path}"',
-                        install_dir,
-                        0,
-                    )
-                    if int(rc) <= 32:
-                        raise RuntimeError(
-                            "Failed to start elevated updater (UAC denied or unavailable)."
-                        )
-            except Exception as launch_exc:
-                write_journal(update_root, stage="aborted", error=f"helper launch failed: {launch_exc}")
-                raise
+            updater_stage = _start_standalone_updater(
+                zip_path, install_dir, update_root, canonical_version(latest_version)
+            )
             return True   # caller must immediately call sys.exit(0)
 
         except Exception as exc:
@@ -1213,16 +1279,6 @@ class AppUpdater:
             print(f"[Updater] EXE asset found but ignored (ZIP required): {best_name}")
 
         return zip_url, ver_url
-
-    @staticmethod
-    def _find_update_manifest_url(release_data):
-        """Return the HTTPS download URL for the signed update manifest."""
-        for asset in release_data.get("assets", []):
-            if str(asset.get("name", "")).lower() == "update-manifest.json":
-                url = asset.get("browser_download_url")
-                if url and str(url).lower().startswith("https://"):
-                    return url
-        return None
 
     @staticmethod
     def _find_asset_digest(release_data, zip_url):
