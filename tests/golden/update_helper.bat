@@ -23,16 +23,26 @@ goto WAIT
 ping 127.0.0.1 -n 6 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 5"
 
 rem -- verified backup of the complete current installation --
-set /a BACKUP_ATTEMPTS=0
-:BACKUP_ATTEMPT
-set /a BACKUP_ATTEMPTS+=1
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_journal.ps1" -Stage backup_started
 if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=transaction journal is not writable"& echo ERROR: transaction journal is not writable.& goto ABORT)
+rem -- bounded retry: an antivirus scan can lock files for a few seconds; nothing is modified yet --
+set /a BACKUP_TRY=0
+:BACKUP_ATTEMPT
+set /a BACKUP_TRY+=1
 if exist "%NEW_BACKUP_DIR%" rmdir /S /Q "%NEW_BACKUP_DIR%"
-robocopy "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\backups" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\exports" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\logs" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\settings" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\user_data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\userdata" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 (set "FAIL_REASON=Could not back up current installation"& echo ERROR: Could not back up current installation.& goto ABORT)
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\_backup_manifest.json" -DiagnosticsPath "C:\Users\Test User\AppData\Local\DyeMasterPro\logs\backup_verification.txt"
-if not "%ERRORLEVEL%"=="0" (if %BACKUP_ATTEMPTS% LSS 3 (echo WARNING: Backup verification failed; retrying after antivirus/file scan delay.& rmdir /S /Q "%NEW_BACKUP_DIR%" >nul 2>&1& ping 127.0.0.1 -n 4 -w 1000 >nul 2>&1& goto BACKUP_ATTEMPT) else (set "FAIL_REASON=Backup verification failed after 3 attempts; see backup_verification.txt"& echo ERROR: Backup verification failed after 3 attempts.& goto ABORT))
+robocopy "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\backups" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\exports" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\logs" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\settings" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\user_data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\userdata" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP /LOG+:"C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log"
+set "BACKUP_RC=%ERRORLEVEL%"
+>>"C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log" echo [%DATE% %TIME%] update.bat: backup attempt %BACKUP_TRY% robocopy exit code %BACKUP_RC%
+if %BACKUP_RC% GEQ 8 (set "BACKUP_FAIL=Could not back up current installation"& goto BACKUP_FAILED_TRY)
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\_backup_manifest.json" -LogPath "C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log"
+if "%ERRORLEVEL%"=="0" goto BACKUP_OK
+set "BACKUP_FAIL=Backup verification failed"
+:BACKUP_FAILED_TRY
+>>"C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log" echo [%DATE% %TIME%] update.bat: backup attempt %BACKUP_TRY% failed - %BACKUP_FAIL%
+if %BACKUP_TRY% GEQ 3 (set "FAIL_REASON=%BACKUP_FAIL% after %BACKUP_TRY% attempts"& echo ERROR: %BACKUP_FAIL%.& goto ABORT)
+ping 127.0.0.1 -n 6 -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 5"
+goto BACKUP_ATTEMPT
+:BACKUP_OK
 if exist "%BACKUP_DIR%" (
   if exist "%BACKUP_DIR%.previous" (set "FAIL_REASON=previous backup slot is occupied"& echo ERROR: previous backup slot is occupied.& goto ABORT)
   move /Y "%BACKUP_DIR%" "%BACKUP_DIR%.previous" >nul
@@ -87,15 +97,15 @@ echo Update failed; restoring the previous installation.
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_journal.ps1" -Stage rollback_started
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_stop_install_processes.ps1" -InstallDir "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro"
 if not exist "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" (set "FAIL_REASON=no verified backup available"& echo ERROR: no verified backup available.& goto ROLLBACK_FAILED)
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "%BACKUP_DIR%" -Backup "%BACKUP_DIR%" -ManifestPath "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" -RequireManifest
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "%BACKUP_DIR%" -Backup "%BACKUP_DIR%" -ManifestPath "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" -RequireManifest -LogPath "C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log"
 if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=Backup failed verification; refusing to restore from it"& echo ERROR: Backup failed verification; refusing to restore from it.& goto ROLLBACK_FAILED)
 robocopy "%BACKUP_DIR%" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" /MIR /XD "%BACKUP_DIR%" "_update_staging" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\backups" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\exports" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\logs" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\settings" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\user_data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\userdata" "%BACKUP_DIR%\backups" "%BACKUP_DIR%\data" "%BACKUP_DIR%\exports" "%BACKUP_DIR%\logs" "%BACKUP_DIR%\settings" "%BACKUP_DIR%\user_data" "%BACKUP_DIR%\userdata" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 (set "FAIL_REASON=Restoring the previous installation failed"& echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "%BACKUP_DIR%" -Backup "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" -ManifestPath "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" -RequireManifest
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "%BACKUP_DIR%" -Backup "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" -ManifestPath "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" -RequireManifest -LogPath "C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log"
 if "%ERRORLEVEL%"=="0" goto ROLLBACK_VERIFIED
 robocopy "%BACKUP_DIR%" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" /MIR /IS /IT /XD "%BACKUP_DIR%" "_update_staging" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\backups" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\exports" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\logs" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\settings" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\user_data" "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro\userdata" "%BACKUP_DIR%\backups" "%BACKUP_DIR%\data" "%BACKUP_DIR%\exports" "%BACKUP_DIR%\logs" "%BACKUP_DIR%\settings" "%BACKUP_DIR%\user_data" "%BACKUP_DIR%\userdata" /XF _backup_manifest.json *.db *.sqlite *.sqlite3 /R:3 /W:2 /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 (set "FAIL_REASON=Restoring the previous installation failed"& echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "%BACKUP_DIR%" -Backup "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" -ManifestPath "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" -RequireManifest
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_verify_update_tree.ps1" -Source "%BACKUP_DIR%" -Backup "C:\Users\Test User\AppData\Local\Programs\DyeMaster Pro" -ManifestPath "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_backup_4242\_backup_manifest.json" -RequireManifest -LogPath "C:\Users\Test User\AppData\Local\DyeMasterPro\logs\updater.log"
 if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=Rollback verification failed"& echo ERROR: Rollback verification failed.& goto ROLLBACK_FAILED)
 :ROLLBACK_VERIFIED
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\Test User\AppData\Local\DyeMasterPro\_update_journal.ps1" -Stage rolled_back

@@ -5,9 +5,6 @@ import os
 import sys
 import socket
 import errno
-import hashlib
-import json
-import time
 from pathlib import Path
 from datetime import datetime
 if os.name == "nt":
@@ -127,35 +124,18 @@ except ModuleNotFoundError as e:
     sys.exit(1)
 
 INSTANCE_PORT = 52476  # fallback only (non-Windows)
-LEGACY_UPDATE_LOCK_GRACE_SECONDS = 5 * 60
-
-
-def _single_instance_mutex_name() -> str:
-    identity = os.path.normcase(os.path.realpath(_application_directory()))
-    suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
-    return f"Global\\DyeMasterPro_SingleInstance_{suffix}"
-
-
-def _application_directory() -> str:
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
 
 
 def acquire_single_instance():
     """Acquire a single-instance lock handle."""
     if os.name == "nt":
         try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
-            kernel32.CreateMutexW.restype = ctypes.c_void_p
-            kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-            kernel32.CloseHandle.restype = ctypes.c_int
-            mutex_name = _single_instance_mutex_name()
+            kernel32 = ctypes.windll.kernel32
+            mutex_name = "Global\\DyeMasterPro_SingleInstance"
             handle = kernel32.CreateMutexW(None, False, mutex_name)
             if not handle:
-                raise ctypes.WinError(ctypes.get_last_error())
-            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                raise OSError("CreateMutexW failed")
+            if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
                 kernel32.CloseHandle(handle)
                 print("[single-instance] lock failed (mutex already exists)")
                 _trace_startup("single-instance mutex already exists")
@@ -192,15 +172,6 @@ def _mark_update_startup_success():
     """Signal the generated updater batch after the new process starts."""
     marker = os.environ.get("DYEMASTER_UPDATE_SUCCESS_MARKER", "").strip()
     if not marker:
-        request = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-                               "DyeMasterPro", "update_health_request.txt")
-        try:
-            if os.path.isfile(request):
-                marker = open(request, encoding="utf-8").read().strip()
-                os.remove(request)
-        except OSError:
-            marker = ""
-    if not marker:
         return
     try:
         os.makedirs(os.path.dirname(marker), exist_ok=True)
@@ -213,61 +184,9 @@ def _mark_update_startup_success():
         _trace_startup(f"update success marker failed: {exc}")
 
 
-def _standalone_updater_is_active() -> bool:
-    update_root = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "DyeMasterPro"
-    lock_file = update_root / "update.lock"
-    try:
-        lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
-        updater_pid = int(lock_data["pid"])
-        updater_install_dir = os.path.normcase(os.path.realpath(str(lock_data["install_dir"])))
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        _trace_startup(f"could not read updater lock {lock_file}: {exc}")
-        return True
-    except (ValueError, KeyError, TypeError):
-        try:
-            recent = time.time() - lock_file.stat().st_mtime < LEGACY_UPDATE_LOCK_GRACE_SECONDS
-        except FileNotFoundError:
-            return False
-        except OSError as exc:
-            _trace_startup(f"could not inspect updater lock {lock_file}: {exc}")
-            return True
-        if recent:
-            _trace_startup(f"legacy updater lock is recent; deferring startup: {lock_file}")
-            return True
-        _trace_startup(f"updater lock is invalid: {lock_file}")
-        return False
-
-    current_install_dir = os.path.normcase(os.path.realpath(_application_directory()))
-    if current_install_dir != updater_install_dir:
-        return False
-    from app.update_transaction import process_is_alive
-    return process_is_alive(updater_pid)
-
-
-def _should_defer_startup_for_update() -> bool:
-    if os.environ.get("DYEMASTER_UPDATE_SUCCESS_MARKER", "").strip():
-        return False
-    if not _standalone_updater_is_active():
-        return False
-    update_request = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "DyeMasterPro" / "update_health_request.txt"
-    return not update_request.is_file()
-
-
 def main():
     """الدخول → Login Screen → GUI"""
     _trace_startup("main() started")
-    if _should_defer_startup_for_update():
-        _trace_startup("startup deferred while the standalone updater is active")
-        try:
-            messagebox.showwarning(
-                "Update in progress",
-                "DyeMaster Pro is finishing an update. Please wait a moment, then start it again.",
-            )
-        except Exception as exc:
-            _trace_startup(f"could not show update-in-progress notice: {exc}")
-        return
     lock_socket = acquire_single_instance()
     if lock_socket is None:
         print("[single-instance] another instance already running; exiting")

@@ -1,8 +1,13 @@
-param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [string]$DiagnosticsPath, [switch]$RequireManifest)
+param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [switch]$RequireManifest, [string]$LogPath)
 $ErrorActionPreference = 'Stop'
+function Log([string]$Message) {
+  if ($LogPath) { try { Add-Content -LiteralPath $LogPath -Value ('[verify] ' + $Message) } catch { } }
+}
+function Fail([string]$Message) { Log $Message; exit 1 }
 function Normalize([string]$Relative) { return $Relative.Replace('/','\').ToLowerInvariant() }
 function Protected([string]$Relative) {
   $parts = $Relative -split '[\\/]'
+  foreach ($part in $parts) { if ($part.ToLowerInvariant() -eq '_update_staging') { return $true } }
   if (@('data','backups','logs','exports','settings','userdata','user_data') -contains $parts[0].ToLowerInvariant()) { return $true }
   $lower = $Relative.ToLowerInvariant()
   return $lower.EndsWith('.db') -or $lower.EndsWith('.sqlite') -or $lower.EndsWith('.sqlite3')
@@ -31,6 +36,14 @@ function Manifest([string]$Root) {
   }
   return $result
 }
+function Compare-Trees($Left, $Right, [string]$LeftName, [string]$RightName) {
+  $missing = @($Left.Keys | Where-Object { !$Right.ContainsKey($_) } | Select-Object -First 5)
+  if ($missing.Count -gt 0) { Fail ("$LeftName has files missing from ${RightName}: " + ($missing -join ', ')) }
+  $extra = @($Right.Keys | Where-Object { !$Left.ContainsKey($_) } | Select-Object -First 5)
+  if ($extra.Count -gt 0) { Fail ("$RightName has extra files not in ${LeftName}: " + ($extra -join ', ')) }
+  $different = @($Left.Keys | Where-Object { $Left[$_] -ne $Right[$_] } | Select-Object -First 5)
+  if ($different.Count -gt 0) { Fail ("content differs between $LeftName and ${RightName}: " + ($different -join ', ')) }
+}
 try {
   $sourceManifest = Manifest $Source
   $backupManifest = Manifest $Backup
@@ -39,30 +52,18 @@ try {
       $expected = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
       $expectedMap = @{}
       foreach ($prop in $expected.PSObject.Properties) { $expectedMap[(Normalize $prop.Name)] = [string]$prop.Value }
-      if ($expectedMap.Count -ne $sourceManifest.Count -or $expectedMap.Count -eq 0) { exit 1 }
-      foreach ($key in $expectedMap.Keys) { if (!$sourceManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $expectedMap[$key]) { exit 1 } }
+      if ($expectedMap.Count -eq 0) { Fail 'the manifest is empty' }
+      Compare-Trees $expectedMap $sourceManifest 'manifest' 'source tree'
     } elseif ($RequireManifest) {
-      exit 1
+      Fail ('required manifest is missing: ' + $ManifestPath)
     } else {
-      if ($sourceManifest.Count -eq 0) { exit 1 }
+      if ($sourceManifest.Count -eq 0) { Fail 'the source tree has no files to back up' }
       $sourceManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
     }
   }
-  $missing = @($sourceManifest.Keys | Where-Object { !$backupManifest.ContainsKey($_) })
-  $extra = @($backupManifest.Keys | Where-Object { !$sourceManifest.ContainsKey($_) })
-  $different = @($sourceManifest.Keys | Where-Object { $backupManifest.ContainsKey($_) -and $sourceManifest[$_] -ne $backupManifest[$_] })
-  if ($DiagnosticsPath -and (($sourceManifest.Count -ne $backupManifest.Count) -or $missing.Count -or $extra.Count -or $different.Count)) {
-    @(
-      "source=$($sourceManifest.Count) backup=$($backupManifest.Count)",
-      "missing=$($missing -join ';')",
-      "extra=$($extra -join ';')",
-      "different=$($different -join ';')"
-    ) | Set-Content -LiteralPath $DiagnosticsPath -Encoding UTF8
-  }
-  if ($sourceManifest.Count -ne $backupManifest.Count) { exit 1 }
-  foreach ($key in $sourceManifest.Keys) { if (!$backupManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $backupManifest[$key]) { exit 1 } }
+  Compare-Trees $sourceManifest $backupManifest 'source tree' 'backup tree'
   exit 0
 } catch {
-  if ($DiagnosticsPath) { "verify-error=$($_.Exception.Message)" | Set-Content -LiteralPath $DiagnosticsPath -Encoding UTF8 }
+  Log ('exception: ' + $_.Exception.Message)
   exit 1
 }

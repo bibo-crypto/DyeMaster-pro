@@ -88,18 +88,11 @@ python tools/audit.py
 BUILD.bat v1.0.5
 ```
 
-يثبت السكربت متطلبات البناء من `requirements-dev.txt`، وينشئ نسخة PyInstaller onedir ثم يحزمها في:
-`dist\DyeMasterPro.zip`.
+ينشئ السكربت نسخة PyInstaller onedir ثم يحزمها في:
+`dist\DyeMasterPro-1.0.5.zip`.
 يجب استخدام قيمة الـtag نفسها عند إنشاء GitHub Release؛ يحتوي الملف المضغوط على
-`DyeMasterPro.exe` و`DyeMasterUpdater.exe` و`version.txt` وباقي ملفات التشغيل المطلوبة للتحديث داخل التطبيق.
+`DyeMasterPro.exe` و`version.txt` وباقي ملفات التشغيل المطلوبة للتحديث داخل التطبيق.
 إذا لم تمرّ فحوصات الملف التنفيذي أو الـZIP يتوقف السكربت بحالة فشل ولا يعلن نجاح البناء.
-
-### نشر تحديث للتطبيق
-
-1. اختر tag جديدًا أعلى من آخر إصدار منشور، ثم ابنِ الحزمة به، مثل `BUILD.bat v1.3.8`.
-2. أنشئ GitHub Release بنفس الـtag وارفع `dist\DyeMasterPro.zip` دون إعادة تسميته أو تعديله؛ التطبيق يتحقق من SHA-256 الذي يعرضه GitHub للأصل.
-3. انشر الـRelease بعد التأكد أن الأصل هو `DyeMasterPro.zip`. يمكن إرفاق `installer_output\DyeMasterPro_Setup-<version>.exe` اختياريًا للتثبيتات الجديدة.
-4. لا تعِد استخدام tag منشور؛ انشر إصلاحات التحديث تحت إصدار جديد حتى يلتقطه خيار فحص التحديث داخل التطبيق.
 
 ## 👤 المطور
 

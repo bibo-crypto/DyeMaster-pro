@@ -42,6 +42,8 @@ DB_BYTES = b"SQLite format 3\x00 live user database - must never change"
 def _tree(path: Path) -> dict:
     result = {}
     for item in sorted(path.rglob("*")):
+        if "_update_staging" in item.relative_to(path).parts:
+            continue
         if item.is_file():
             result[item.relative_to(path).as_posix()] = hashlib.sha256(item.read_bytes()).hexdigest()
     return result
@@ -61,7 +63,7 @@ def _wait_until(predicate, timeout=60.0, message="condition"):
     raise AssertionError(f"timed out waiting for {message}")
 
 
-def _hold(path: Path, share: str):
+def _hold(path: Path, share: str, seconds: int = 180):
     """Open *path* with a real OS handle (share='Read' denies writers, 'None' denies everyone)."""
     fd, raw_ready = tempfile.mkstemp(prefix="dm_held_", suffix=".flag")
     os.close(fd)
@@ -70,7 +72,7 @@ def _hold(path: Path, share: str):
     p_esc = str(path).replace("'", "''")
     r_esc = str(ready).replace("'", "''")
     script = (f"$f=[IO.File]::Open('{p_esc}','Open','Read','{share}'); "
-              f"New-Item -ItemType File -Path '{r_esc}' | Out-Null; Start-Sleep -Seconds 180")
+              f"New-Item -ItemType File -Path '{r_esc}' | Out-Null; Start-Sleep -Seconds {seconds}")
     proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     proc._ready_file = ready
@@ -88,12 +90,14 @@ def _stop_proc(proc) -> None:
 
 
 class Scenario:
-    def __init__(self, tmp_path: Path, monkeypatch, install_name="Program Files (x86)", new_app=GOOD_NEW_APP):
+    def __init__(self, tmp_path: Path, monkeypatch, install_name="Program Files (x86)", new_app=GOOD_NEW_APP,
+                 staging_in_install=False):
         self.base = tmp_path / "Test Root"
         self.install = self.base / install_name / "DyeMaster Pro"
         self.local = self.base / "Local App Data"
         self.update_root = self.local / "DyeMasterPro"
-        self.stage_root = self.base / "stage root"
+        # Production layout for a per-user install: the staging folder lives INSIDE the install dir.
+        self.stage_root = (self.install / "_update_staging") if staging_in_install else (self.base / "stage root")
         self.new_dir = self.stage_root / "extracted"
         self.exe = "DyeMasterPro.cmd"
         for d in (self.install / "_internal" / "lib", self.install / "data", self.update_root / "data",
@@ -114,6 +118,8 @@ class Scenario:
         (self.new_dir / "_internal" / "lib" / "core.dll").write_bytes(b"new-core" * 1000)
         (self.new_dir / "version.txt").write_text("1.0.5\n")
         (self.new_dir / "data" / "must-not-be-installed.db").write_bytes(b"leak")
+        if staging_in_install:
+            (self.stage_root / "DyeMasterPro.zip").write_bytes(b"zip" * 4000)
         self.db_backup = self.update_root / "backups" / "before-update.db"
         self.db_backup.write_bytes(DB_BYTES)
         self.marker = self.update_root / "backups" / "pending_update_restore.txt"
@@ -233,8 +239,9 @@ def _db_untouched(s: Scenario):
 # =============================================================== update helper
 
 @pytest.mark.parametrize("install_name", ["Program Files (x86)", "Dye 100% (x86) & Co"])
-def test_successful_update_replaces_files_and_keeps_data_and_a_verified_backup(tmp_path, monkeypatch, install_name):
-    s = Scenario(tmp_path, monkeypatch, install_name=install_name).prepare()
+@pytest.mark.parametrize("staging_in_install", [False, True], ids=["staging-outside", "staging-inside-install"])
+def test_successful_update_replaces_files_and_keeps_data_and_a_verified_backup(tmp_path, monkeypatch, install_name, staging_in_install):
+    s = Scenario(tmp_path, monkeypatch, install_name=install_name, staging_in_install=staging_in_install).prepare()
     s.run_bat()
     assert s.stage() == "confirmed"
     assert (s.install / "_internal" / "lib" / "core.dll").read_bytes().startswith(b"new-core")
@@ -250,8 +257,9 @@ def test_successful_update_replaces_files_and_keeps_data_and_a_verified_backup(t
     assert not (s.update_root / "_update_recovery.lock").exists()
 
 
-def test_new_version_that_never_starts_is_rolled_back_and_old_version_relaunched(tmp_path, monkeypatch):
-    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP).prepare(max_start_attempts=3)
+@pytest.mark.parametrize("staging_in_install", [False, True], ids=["staging-outside", "staging-inside-install"])
+def test_new_version_that_never_starts_is_rolled_back_and_old_version_relaunched(tmp_path, monkeypatch, staging_in_install):
+    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP, staging_in_install=staging_in_install).prepare(max_start_attempts=3)
     before = _tree(s.install)
     s.run_bat()
     s.wait_launched("old")
@@ -266,8 +274,9 @@ def test_new_version_that_never_starts_is_rolled_back_and_old_version_relaunched
     assert s.start_application() == "NORMAL"
 
 
-def test_copy_failure_caused_by_a_locked_file_rolls_back_and_relaunches(tmp_path, monkeypatch):
-    s = Scenario(tmp_path, monkeypatch).prepare()
+@pytest.mark.parametrize("staging_in_install", [False, True], ids=["staging-outside", "staging-inside-install"])
+def test_copy_failure_caused_by_a_locked_file_rolls_back_and_relaunches(tmp_path, monkeypatch, staging_in_install):
+    s = Scenario(tmp_path, monkeypatch, staging_in_install=staging_in_install).prepare()
     before = _tree(s.install)
     holder = _hold(s.install / "_internal" / "lib" / "core.dll", "Read")   # writers are denied
     try:
@@ -282,8 +291,9 @@ def test_copy_failure_caused_by_a_locked_file_rolls_back_and_relaunches(tmp_path
     _db_untouched(s)
 
 
-def test_unreadable_file_aborts_before_replacement_without_touching_the_installation(tmp_path, monkeypatch):
-    s = Scenario(tmp_path, monkeypatch).prepare()
+@pytest.mark.parametrize("staging_in_install", [False, True], ids=["staging-outside", "staging-inside-install"])
+def test_unreadable_file_aborts_before_replacement_without_touching_the_installation(tmp_path, monkeypatch, staging_in_install):
+    s = Scenario(tmp_path, monkeypatch, staging_in_install=staging_in_install).prepare(backup_retry_wait_seconds=1)
     before = _tree(s.install)
     holder = _hold(s.install / "_internal" / "lib" / "core.dll", "None")   # nobody can even read it
     try:
@@ -292,11 +302,26 @@ def test_unreadable_file_aborts_before_replacement_without_touching_the_installa
         _stop_proc(holder)
     s.wait_launched("old")
     assert s.stage() == "aborted"
+    assert "after 3 attempts" in s.reason() and "backup attempt 3" in s.updater_log()
     assert _without(_tree(s.install), "launch.log") == _without(before, "launch.log")
     assert not s.backup_dir(), "no half-made backup may be promoted"
     assert not s.marker.exists()
     _db_untouched(s)
     assert s.start_application() == "NORMAL"
+
+
+def test_transient_file_lock_during_backup_is_retried_and_the_update_succeeds(tmp_path, monkeypatch):
+    """An antivirus scan can lock a file for a few seconds; the backup step retries instead of aborting."""
+    s = Scenario(tmp_path, monkeypatch, staging_in_install=True).prepare(backup_retry_wait_seconds=3)
+    holder = _hold(s.install / "_internal" / "lib" / "core.dll", "None", seconds=12)
+    try:
+        s.run_bat()
+    finally:
+        holder.kill()
+    assert s.stage() == "confirmed", s.updater_log()
+    assert (s.install / "_internal" / "lib" / "core.dll").read_bytes().startswith(b"new-core")
+    assert "backup attempt" in s.updater_log()
+    _db_untouched(s)
 
 
 @pytest.mark.parametrize("sabotage", ["corrupt_journal", "missing_journal_helper", "missing_verify_helper"])
@@ -369,8 +394,9 @@ def test_interruption_before_backup_recovers_and_starts_normally(tmp_path, monke
     assert s.start_application() == "NORMAL"          # and stays normal: no loop
 
 
-def test_power_loss_after_replacement_restores_and_verifies_the_previous_installation(tmp_path, monkeypatch):
-    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP)
+@pytest.mark.parametrize("staging_in_install", [False, True], ids=["staging-outside", "staging-inside-install"])
+def test_power_loss_after_replacement_restores_and_verifies_the_previous_installation(tmp_path, monkeypatch, staging_in_install):
+    s = Scenario(tmp_path, monkeypatch, new_app=BAD_NEW_APP, staging_in_install=staging_in_install)
     before = _tree(s.install)
     s.crash_after_replacement()
     assert s.start_application() == "RECOVERY"

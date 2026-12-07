@@ -97,16 +97,10 @@ def process_is_alive(pid: int | None) -> bool:
     if os.name == "nt":
         try:
             import ctypes
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
-            kernel32.GetExitCodeProcess.restype = ctypes.c_int
-            kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-            kernel32.CloseHandle.restype = ctypes.c_int
+            kernel32 = ctypes.windll.kernel32
             handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
             if not handle:
-                return ctypes.get_last_error() == 5  # ACCESS_DENIED: the process is still alive
+                return False
             try:
                 code = ctypes.c_ulong()
                 if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -297,6 +291,8 @@ def is_protected(relative: Path) -> bool:
     packages (e.g. ``_internal/pkg.dist-info/licenses/data``) stay updatable.
     """
     parts = relative.parts
+    if STAGING_DIRNAME in {part.casefold() for part in parts}:
+        return True            # the update's own staging folder is never part of an installation tree
     if parts and parts[0].casefold() in PROTECTED_DIRS:
         return True
     return relative.suffix.casefold() in PROTECTED_SUFFIXES

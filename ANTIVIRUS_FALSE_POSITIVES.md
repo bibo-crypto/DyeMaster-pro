@@ -20,8 +20,8 @@ Microsoft Defender على جهازك مسجّلش أي تهديد (الأوام�
      - Microsoft: https://www.microsoft.com/wdsi/filesubmission
      - (اختياري) https://www.virustotal.com لمعرفة أي محركات بتشتبه.
    - انتظر السماح، بعدين انشر الـ Release. السماح بيبقى على الـ hash للجميع.
-3. الـ exe فيه معلومات إصدار (اسم المنتج/الإصدار) من الـ release tag، والمثبت لا يشغّل الـ EXE تلقائيًا
-   بعد التثبيت. شغّل البرنامج يدويًا من اختصار Start أو Desktop بعد انتهاء فحص antivirus.
+3. الـ exe فيه معلومات إصدار (اسم المنتج/الإصدار) من الـ release tag، وخيار "Launch" في الـ installer
+   بقى **غير مفعّل افتراضياً** عشان البرنامج ما يشتغلش في نفس لحظة كتابة آلاف الملفات.
 
 ## على جهاز عليه Avast دلوقتي
 - انتظر انتهاء التحليل (بعض ساعات) ثم شغّل البرنامج.
@@ -41,7 +41,7 @@ Get-MpThreat | Select-Object -Last 5 | Format-List ThreatName,SeverityID,IsActiv
    والسبب كمان محفوظ في `%LOCALAPPDATA%\DyeMasterPro\logs\updater.log`.
 2. لو السبب "exited or was blocked": غالباً الـ antivirus حجز النسخة الجديدة (hash جديد) — ابعت الـ installer/الـ exe
    للـ antivirus **قبل** نشر الـ Release (القسم فوق)، أو استنى انتهاء التحليل.
-3. لو السبب غير واضح، شغّل `tools\collect_update_diagnostics.ps1` وابعت الملف
-   `DyeMaster_update_diagnostics.txt` من سطح المكتب.
+3. لو السبب غير واضح: دوس مرتين على `tools\collect_update_diagnostics.bat` (الشباك بيفضل مفتوح) وابعت الملف
+   `DyeMaster_update_diagnostics.txt` من سطح المكتب. أو افتح `%LOCALAPPDATA%\DyeMasterPro\logs\updater.log` بالـ Notepad.
 4. المحدّث بيستنى النسخة الجديدة لحد دقيقتين لو لسه شغّالة (بداية بطيئة أثناء فحص الـ antivirus)، وبيرجّع
    فوراً (بعد ~10 ثواني) لو العملية اتقفلت أو اتحجبت.

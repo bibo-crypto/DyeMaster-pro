@@ -6,6 +6,7 @@ $out = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DyeMaster_update_dia
 $root = Join-Path $env:LOCALAPPDATA 'DyeMasterPro'
 $install = Join-Path $env:LOCALAPPDATA 'Programs\DyeMaster Pro'
 $lines = New-Object System.Collections.Generic.List[string]
+try {
 function Section($title) { $lines.Add(''); $lines.Add('=== ' + $title + ' ===') }
 function Tail($path, $n) { if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Tail $n -ErrorAction SilentlyContinue | ForEach-Object { $lines.Add([string]$_) } } else { $lines.Add('(missing) ' + $path) } }
 
@@ -50,5 +51,8 @@ try {
 Section 'Microsoft Defender detections (empty if another antivirus is active)'
 try { Get-MpThreatDetection -ErrorAction Stop | Select-Object -Last 5 | ForEach-Object { $lines.Add(($_ | Format-List | Out-String)) } } catch { $lines.Add('(not available)') }
 
-$lines | Set-Content -LiteralPath $out -Encoding UTF8
-Write-Host "Saved: $out"
+} catch {
+  $lines.Add('SCRIPT ERROR: ' + ($_ | Out-String))
+  Write-Host ('SCRIPT ERROR: ' + ($_ | Out-String)) -ForegroundColor Red
+}
+try { $lines | Set-Content -LiteralPath $out -Encoding UTF8; Write-Host "Saved: $out" } catch { Write-Host ('Could not write ' + $out + ': ' + $_) -ForegroundColor Red }

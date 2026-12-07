@@ -6,10 +6,14 @@ GitHub Release format expected:
   - Asset: version.txt  (optional, plain text version number)
 
 Update flow:
-  1. Download and validate the complete release ZIP.
-  2. Stage a copy of the small standalone DyeMasterUpdater.exe.
-  3. Let that updater wait for this process, verify a backup, mirror the new
-     application tree, preserve user data, verify startup, and roll back on failure.
+  1. Download main.zip into a staging folder next to the current exe
+  2. Extract zip into staging/_new_version/
+  3. Write a .bat that:
+       a) Waits for this process to exit (tasklist loop)
+       b) Renames current folder contents to .old
+       c) Moves new contents into place
+       d) Launches new main.exe
+       e) Cleans up .old files and itself
 """
 
 import ctypes
@@ -20,8 +24,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
-from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 import zipfile
@@ -71,49 +73,6 @@ def _is_dir_writable(path: str) -> bool:
         return True
     except Exception:
         return False
-
-
-def _needs_elevation(install_dir: str) -> bool:
-    """Return whether the standalone updater needs UAC to replace the install tree."""
-    probe = os.path.join(install_dir, f".dyemaster_write_test_{os.getpid()}.tmp")
-    try:
-        with open(probe, "w", encoding="ascii") as stream:
-            stream.write("x")
-        os.remove(probe)
-        return False
-    except OSError:
-        return True
-
-
-def _start_standalone_updater(zip_path: str, install_dir: str, update_root: str, version: str) -> Path:
-    """Stage and start DyeMasterUpdater.exe; no cmd.exe/PowerShell helper is generated."""
-    installed = os.path.join(install_dir, "DyeMasterUpdater.exe")
-    if not os.path.isfile(installed):
-        raise RuntimeError(f"The installed updater is missing: {installed}")
-    stage = tempfile.mkdtemp(prefix="DyeMaster_Update_")
-    staged = os.path.join(stage, "DyeMasterUpdater.exe")
-    try:
-        shutil.copy2(installed, staged)
-        marker = os.path.join(stage, "updater_started.ok")
-        backup = os.path.join(update_root, f"_update_backup_{os.getpid()}")
-        args = ["--zip", zip_path, "--install-dir", install_dir, "--backup-dir", backup,
-                "--version", canonical_version(version), "--parent-pid", str(os.getpid()),
-                "--started-marker", marker, "--lock-file", os.path.join(update_root, "update.lock")]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if _needs_elevation(install_dir):
-            if sys.platform != "win32":
-                raise RuntimeError("Administrator approval is required for this installation.")
-            params = " ".join('"' + a.replace('"', '\\"') + '"' for a in args)
-            result = ctypes.windll.shell32.ShellExecuteW(None, "runas", staged, params, stage, 1)
-            if int(result) <= 32:
-                raise RuntimeError(f"Windows refused to start the updater (ShellExecute code {int(result)}).")
-        else:
-            subprocess.Popen([staged, *args], cwd=stage, creationflags=flags, close_fds=True,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return Path(stage)
-    except Exception:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
 
 
 def _get_user_update_root() -> str:
@@ -219,11 +178,18 @@ try {{
 
 
 def _write_verify_script(path: str) -> None:
-    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [string]$DiagnosticsPath, [switch]$RequireManifest)
+    """Compares two trees (SHA-256 per file).  Ignores user data and the update staging folder - exactly
+    what the robocopy backup/restore excludes - and logs the reason of any mismatch (``-LogPath``)."""
+    content = r'''param([Parameter(Mandatory=$true)][string]$Source, [Parameter(Mandatory=$true)][string]$Backup, [string]$ManifestPath, [switch]$RequireManifest, [string]$LogPath)
 $ErrorActionPreference = 'Stop'
+function Log([string]$Message) {
+  if ($LogPath) { try { Add-Content -LiteralPath $LogPath -Value ('[verify] ' + $Message) } catch { } }
+}
+function Fail([string]$Message) { Log $Message; exit 1 }
 function Normalize([string]$Relative) { return $Relative.Replace('/','\').ToLowerInvariant() }
 function Protected([string]$Relative) {
   $parts = $Relative -split '[\\/]'
+  foreach ($part in $parts) { if ($part.ToLowerInvariant() -eq '_update_staging') { return $true } }
   if (@('data','backups','logs','exports','settings','userdata','user_data') -contains $parts[0].ToLowerInvariant()) { return $true }
   $lower = $Relative.ToLowerInvariant()
   return $lower.EndsWith('.db') -or $lower.EndsWith('.sqlite') -or $lower.EndsWith('.sqlite3')
@@ -252,6 +218,14 @@ function Manifest([string]$Root) {
   }
   return $result
 }
+function Compare-Trees($Left, $Right, [string]$LeftName, [string]$RightName) {
+  $missing = @($Left.Keys | Where-Object { !$Right.ContainsKey($_) } | Select-Object -First 5)
+  if ($missing.Count -gt 0) { Fail ("$LeftName has files missing from ${RightName}: " + ($missing -join ', ')) }
+  $extra = @($Right.Keys | Where-Object { !$Left.ContainsKey($_) } | Select-Object -First 5)
+  if ($extra.Count -gt 0) { Fail ("$RightName has extra files not in ${LeftName}: " + ($extra -join ', ')) }
+  $different = @($Left.Keys | Where-Object { $Left[$_] -ne $Right[$_] } | Select-Object -First 5)
+  if ($different.Count -gt 0) { Fail ("content differs between $LeftName and ${RightName}: " + ($different -join ', ')) }
+}
 try {
   $sourceManifest = Manifest $Source
   $backupManifest = Manifest $Backup
@@ -260,31 +234,19 @@ try {
       $expected = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
       $expectedMap = @{}
       foreach ($prop in $expected.PSObject.Properties) { $expectedMap[(Normalize $prop.Name)] = [string]$prop.Value }
-      if ($expectedMap.Count -ne $sourceManifest.Count -or $expectedMap.Count -eq 0) { exit 1 }
-      foreach ($key in $expectedMap.Keys) { if (!$sourceManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $expectedMap[$key]) { exit 1 } }
+      if ($expectedMap.Count -eq 0) { Fail 'the manifest is empty' }
+      Compare-Trees $expectedMap $sourceManifest 'manifest' 'source tree'
     } elseif ($RequireManifest) {
-      exit 1
+      Fail ('required manifest is missing: ' + $ManifestPath)
     } else {
-      if ($sourceManifest.Count -eq 0) { exit 1 }
+      if ($sourceManifest.Count -eq 0) { Fail 'the source tree has no files to back up' }
       $sourceManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
     }
   }
-  $missing = @($sourceManifest.Keys | Where-Object { !$backupManifest.ContainsKey($_) })
-  $extra = @($backupManifest.Keys | Where-Object { !$sourceManifest.ContainsKey($_) })
-  $different = @($sourceManifest.Keys | Where-Object { $backupManifest.ContainsKey($_) -and $sourceManifest[$_] -ne $backupManifest[$_] })
-  if ($DiagnosticsPath -and (($sourceManifest.Count -ne $backupManifest.Count) -or $missing.Count -or $extra.Count -or $different.Count)) {
-    @(
-      "source=$($sourceManifest.Count) backup=$($backupManifest.Count)",
-      "missing=$($missing -join ';')",
-      "extra=$($extra -join ';')",
-      "different=$($different -join ';')"
-    ) | Set-Content -LiteralPath $DiagnosticsPath -Encoding UTF8
-  }
-  if ($sourceManifest.Count -ne $backupManifest.Count) { exit 1 }
-  foreach ($key in $sourceManifest.Keys) { if (!$backupManifest.ContainsKey($key) -or $sourceManifest[$key] -ne $backupManifest[$key]) { exit 1 } }
+  Compare-Trees $sourceManifest $backupManifest 'source tree' 'backup tree'
   exit 0
 } catch {
-  if ($DiagnosticsPath) { "verify-error=$($_.Exception.Message)" | Set-Content -LiteralPath $DiagnosticsPath -Encoding UTF8 }
+  Log ('exception: ' + $_.Exception.Message)
   exit 1
 }
 '''
@@ -325,6 +287,7 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
     ``%1`` (optional) is the PID of the process that requested recovery.
     """
     manifest = ntpath.join(backup_dir, "_backup_manifest.json")
+    log_file = ntpath.join(ntpath.dirname(journal_script), "logs", "updater.log")
     jr = lambda stage: f'{_PS} "{_bq(journal_script)}" -Stage {stage}'
     lines = [
         "@echo off", "setlocal EnableExtensions",
@@ -344,11 +307,11 @@ def _write_recovery_bat(path: str, install_dir: str, backup_dir: str, journal_sc
     if stop_script:
         lines.append(f'{_PS} "{_bq(stop_script)}" -InstallDir "{_bq(install_dir)}"')
     lines += [
-        f'{_PS} "{_bq(verify_script)}" -Source "{_bq(backup_dir)}" -Backup "{_bq(backup_dir)}" -ManifestPath "{_bq(manifest)}" -RequireManifest',
+        f'{_PS} "{_bq(verify_script)}" -Source "{_bq(backup_dir)}" -Backup "{_bq(backup_dir)}" -ManifestPath "{_bq(manifest)}" -RequireManifest -LogPath \"{_bq(log_file)}\"',
         'if not "%ERRORLEVEL%"=="0" goto RECOVERY_FAILED',
         f'robocopy "{_bq(backup_dir)}" "{_bq(install_dir)}" /MIR /IS /IT /XD "{_bq(backup_dir)}" "_update_staging" {_xd(_bq(install_dir), _bq(backup_dir))} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
         "if errorlevel 8 goto RECOVERY_FAILED",
-        f'{_PS} "{_bq(verify_script)}" -Source "{_bq(backup_dir)}" -Backup "{_bq(install_dir)}" -ManifestPath "{_bq(manifest)}" -RequireManifest',
+        f'{_PS} "{_bq(verify_script)}" -Source "{_bq(backup_dir)}" -Backup "{_bq(install_dir)}" -ManifestPath "{_bq(manifest)}" -RequireManifest -LogPath \"{_bq(log_file)}\"',
         'if not "%ERRORLEVEL%"=="0" goto RECOVERY_FAILED',
         jr("rolled_back"),
     ]
@@ -373,7 +336,8 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
                       journal_script: str, verify_script: str, stop_script: str, new_exe_dir: str,
                       staging_dir: str, exclude_file: str, pending_restore_marker: str = "",
                       settle_seconds: int = 5, max_start_attempts: int = 120, max_wait_attempts: int = 180,
-                      crash_grace_attempts: int = 8) -> str:
+                      crash_grace_attempts: int = 8, backup_attempts: int = 3,
+                      backup_retry_wait_seconds: int = 5) -> str:
     """Return the text of the update helper batch file.
 
     Safety properties (each exercised by tests/test_windows_update_integration.py):
@@ -413,7 +377,6 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
     logs_dir = ntpath.join(update_root_dir, "logs")
     log_file = ntpath.join(logs_dir, "updater.log")
     reason_file = ntpath.join(update_root_dir, UPDATE_FAILURE_REASON_NAME)
-    backup_diagnostics = ntpath.join(logs_dir, "backup_verification.txt")
     lines = [
         "@echo off", "setlocal EnableExtensions",
         f'cd /D "{inst}"',
@@ -439,16 +402,26 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         settle_line,
         "",
         "rem -- verified backup of the complete current installation --",
-        'set /a BACKUP_ATTEMPTS=0',
-        ":BACKUP_ATTEMPT",
-        'set /a BACKUP_ATTEMPTS+=1',
         jr("backup_started"),
         'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=transaction journal is not writable"& echo ERROR: transaction journal is not writable.& goto ABORT)',
+        "rem -- bounded retry: an antivirus scan can lock files for a few seconds; nothing is modified yet --",
+        "set /a BACKUP_TRY=0",
+        ":BACKUP_ATTEMPT",
+        "set /a BACKUP_TRY+=1",
         'if exist "%NEW_BACKUP_DIR%" rmdir /S /Q "%NEW_BACKUP_DIR%"',
-        f'robocopy "{inst}" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" {_xd(inst)} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
-        "if errorlevel 8 (set \"FAIL_REASON=Could not back up current installation\"& echo ERROR: Could not back up current installation.& goto ABORT)",
-        f'{_PS} "{_bq(verify_script)}" -Source "{inst}" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\\_backup_manifest.json" -DiagnosticsPath "{_bq(backup_diagnostics)}"',
-        'if not "%ERRORLEVEL%"=="0" (if %BACKUP_ATTEMPTS% LSS 3 (echo WARNING: Backup verification failed; retrying after antivirus/file scan delay.& rmdir /S /Q "%NEW_BACKUP_DIR%" >nul 2>&1& ping 127.0.0.1 -n 4 -w 1000 >nul 2>&1& goto BACKUP_ATTEMPT) else (set "FAIL_REASON=Backup verification failed after 3 attempts; see backup_verification.txt"& echo ERROR: Backup verification failed after 3 attempts.& goto ABORT))',
+        f'robocopy "{inst}" "%NEW_BACKUP_DIR%" /E /XD "%BACKUP_DIR%" "%NEW_BACKUP_DIR%" "_update_staging" {_xd(inst)} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} /LOG+:"{_bq(log_file)}"',
+        'set "BACKUP_RC=%ERRORLEVEL%"',
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: backup attempt %BACKUP_TRY% robocopy exit code %BACKUP_RC%',
+        'if %BACKUP_RC% GEQ 8 (set "BACKUP_FAIL=Could not back up current installation"& goto BACKUP_FAILED_TRY)',
+        f'{_PS} "{_bq(verify_script)}" -Source "{inst}" -Backup "%NEW_BACKUP_DIR%" -ManifestPath "%NEW_BACKUP_DIR%\\_backup_manifest.json" -LogPath "{_bq(log_file)}"',
+        'if "%ERRORLEVEL%"=="0" goto BACKUP_OK',
+        'set "BACKUP_FAIL=Backup verification failed"',
+        ":BACKUP_FAILED_TRY",
+        f'>>"{_bq(log_file)}" echo [%DATE% %TIME%] update.bat: backup attempt %BACKUP_TRY% failed - %BACKUP_FAIL%',
+        f'if %BACKUP_TRY% GEQ {int(backup_attempts)} (set "FAIL_REASON=%BACKUP_FAIL% after %BACKUP_TRY% attempts"& echo ERROR: %BACKUP_FAIL%.& goto ABORT)',
+        f'ping 127.0.0.1 -n {int(backup_retry_wait_seconds) + 1} -w 1000 >nul 2>&1 || powershell.exe -NoProfile -NonInteractive -Command "Start-Sleep -Seconds {int(backup_retry_wait_seconds)}"',
+        "goto BACKUP_ATTEMPT",
+        ":BACKUP_OK",
         'if exist "%BACKUP_DIR%" (',
         '  if exist "%BACKUP_DIR%.previous" (set "FAIL_REASON=previous backup slot is occupied"& echo ERROR: previous backup slot is occupied.& goto ABORT)',
         '  move /Y "%BACKUP_DIR%" "%BACKUP_DIR%.previous" >nul',
@@ -500,15 +473,15 @@ def _build_update_bat(*, install_dir: str, exe_name: str, pid: int, backup_dir: 
         jr("rollback_started"),
         f'{_PS} "{_bq(stop_script)}" -InstallDir "{inst}"',
         f'if not exist "{manifest}" (set "FAIL_REASON=no verified backup available"& echo ERROR: no verified backup available.& goto ROLLBACK_FAILED)',
-        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "%BACKUP_DIR%" -ManifestPath "{manifest}" -RequireManifest',
+        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "%BACKUP_DIR%" -ManifestPath "{manifest}" -RequireManifest -LogPath \"{_bq(log_file)}\"',
         'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=Backup failed verification; refusing to restore from it"& echo ERROR: Backup failed verification; refusing to restore from it.& goto ROLLBACK_FAILED)',
         f'robocopy "%BACKUP_DIR%" "{inst}" /MIR /XD "%BACKUP_DIR%" "_update_staging" {_xd(inst, "%BACKUP_DIR%")} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
         "if errorlevel 8 (set \"FAIL_REASON=Restoring the previous installation failed\"& echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
-        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest',
+        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest -LogPath \"{_bq(log_file)}\"',
         'if "%ERRORLEVEL%"=="0" goto ROLLBACK_VERIFIED',
         f'robocopy "%BACKUP_DIR%" "{inst}" /MIR /IS /IT /XD "%BACKUP_DIR%" "_update_staging" {_xd(inst, "%BACKUP_DIR%")} /XF {_ROBOCOPY_XF} {_ROBOCOPY_OPTS} >nul',
         "if errorlevel 8 (set \"FAIL_REASON=Restoring the previous installation failed\"& echo ERROR: Restoring the previous installation failed.& goto ROLLBACK_FAILED)",
-        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest',
+        f'{_PS} "{_bq(verify_script)}" -Source "%BACKUP_DIR%" -Backup "{inst}" -ManifestPath "{manifest}" -RequireManifest -LogPath \"{_bq(log_file)}\"',
         'if not "%ERRORLEVEL%"=="0" (set "FAIL_REASON=Rollback verification failed"& echo ERROR: Rollback verification failed.& goto ROLLBACK_FAILED)',
         ":ROLLBACK_VERIFIED",
         jr("rolled_back"),
@@ -715,23 +688,6 @@ def pop_update_failure_notice() -> str | None:
     The update helper writes the reason; it is consumed here so the user sees it a single time.
     """
     root = _get_user_update_root()
-    standalone = os.path.join(root, "update_failed.txt")
-    if os.path.isfile(standalone):
-        try:
-            with open(standalone, encoding="utf-8-sig", errors="replace") as stream:
-                fields = dict(line.split("=", 1) for line in stream.read().splitlines() if "=" in line)
-            os.remove(standalone)
-        except OSError:
-            return None
-        version = fields.get("version", "the new version")
-        reason = fields.get("reason", "unknown")
-        state = fields.get("state", "restored")
-        if state == "incomplete":
-            outcome = "the previous version could NOT be restored completely"
-        else:
-            outcome = "the previous working version was restored" if state == "restored" else "nothing was changed"
-        return (f"The update to version {version} was not installed: {outcome}. Your data was not changed.\n\n"
-                f"Reason: {reason}\n\nDetails: {os.path.join(root, 'logs', 'updater.log')}")
     path = os.path.join(root, UPDATE_FAILURE_REASON_NAME)
     if not os.path.isfile(path):
         return None
@@ -888,8 +844,6 @@ class AppUpdater:
             os.makedirs(update_root, exist_ok=True)
             # Refuse a concurrent update BEFORE touching any shared staging/helper file.
             assert_can_begin(update_root)
-            if os.path.exists(os.path.join(update_root, "update.lock")):
-                raise RuntimeError("Another DyeMaster Pro update is already running")
             guard_passed = True
 
             staging_dir  = os.path.join(staging_root, "_update_staging")
@@ -1124,16 +1078,59 @@ class AppUpdater:
             with open(ver_target_in_staging, "w", encoding="utf-8") as vf:
                 vf.write(canonical_version(latest_version) + "\n")
 
-            # ── Launch the standalone updater ─────────────────────────
-            # The updater is a small independently frozen EXE.  It is staged
-            # outside the install tree so it can replace the installed tree
-            # without replacing a running copy of itself.
+            # ── Build the batch updater ──────────────────────────────── #
+            # Keep a complete copy of the old installation until the new
+            # process confirms startup.  This is deliberately a batch helper
+            # because the running Windows executable must exit before files
+            # can be replaced.
+
+            pid = os.getpid()
+            pending_marker = _get_pending_restore_marker()
+            bat_path = _prepare_update_transaction(
+                update_root=update_root, install_dir=install_dir, exe_name=exe_name, exe_stem=exe_stem,
+                new_exe_dir=new_exe_dir, staging_dir=staging_dir, pid=pid,
+                version=canonical_version(latest_version), pending_restore_marker=pending_marker,
+            )
+
+            # The database marker is written only at the point of no return, so a
+            # failure anywhere above can never leave a stale restore request.
             if db_backup_path:
                 _write_pending_restore(db_backup_path)
                 marker_written = True
-            updater_stage = _start_standalone_updater(
-                zip_path, install_dir, update_root, canonical_version(latest_version)
-            )
+
+            # ── Launch batch ─────────────────────────────────────────── #
+            try:
+                if install_writable:
+                    helper = subprocess.Popen(
+                        ["cmd.exe", "/C", bat_path],
+                        cwd=install_dir,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        close_fds=True,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        # The helper waits for this process to exit before it
+                        # writes the journal, so this write cannot race with it.
+                        write_journal(update_root, helper_pid=int(helper.pid))
+                    except Exception:
+                        pass
+                else:
+                    # Protected install path (Program Files): require elevation for file replacement.
+                    rc = ctypes.windll.shell32.ShellExecuteW(
+                        None,
+                        "runas",
+                        "cmd.exe",
+                        f'/C "{bat_path}"',
+                        install_dir,
+                        0,
+                    )
+                    if int(rc) <= 32:
+                        raise RuntimeError(
+                            "Failed to start elevated updater (UAC denied or unavailable)."
+                        )
+            except Exception as launch_exc:
+                write_journal(update_root, stage="aborted", error=f"helper launch failed: {launch_exc}")
+                raise
             return True   # caller must immediately call sys.exit(0)
 
         except Exception as exc:

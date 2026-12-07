@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -80,56 +79,3 @@ def test_success_marker_is_written_after_login_window_is_ready(monkeypatch, tmp_
 
     assert marker.read_text(encoding="utf-8") == "ok\n"
     assert root.mainloop_calls == 1
-
-
-def test_single_instance_mutex_is_scoped_to_the_install_directory(monkeypatch, tmp_path):
-    monkeypatch.setattr(app_main.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(app_main.sys, "executable", str(tmp_path / "install-a" / "DyeMasterPro.exe"))
-    first = app_main._single_instance_mutex_name()
-    monkeypatch.setattr(app_main.sys, "executable", str(tmp_path / "install-b" / "DyeMasterPro.exe"))
-    second = app_main._single_instance_mutex_name()
-
-    assert first.startswith("Global\\DyeMasterPro_SingleInstance_")
-    assert first != second
-
-
-def test_startup_waits_for_updater_unless_it_is_the_health_check_launch(monkeypatch, tmp_path):
-    update_root = tmp_path / "DyeMasterPro"
-    update_root.mkdir()
-    install_dir = tmp_path / "installed"
-    install_dir.mkdir()
-    (update_root / "update.lock").write_text(
-        json.dumps({"pid": 4242, "install_dir": str(install_dir)}) + "\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(app_main.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(app_main.sys, "executable", str(install_dir / "DyeMasterPro.exe"))
-    monkeypatch.delenv("DYEMASTER_UPDATE_SUCCESS_MARKER", raising=False)
-    monkeypatch.setattr("app.update_transaction.process_is_alive", lambda pid: pid == 4242)
-
-    assert app_main._should_defer_startup_for_update()
-
-    monkeypatch.setattr(app_main.sys, "executable", str(tmp_path / "other-install" / "DyeMasterPro.exe"))
-    assert not app_main._should_defer_startup_for_update()
-    monkeypatch.setattr(app_main.sys, "executable", str(install_dir / "DyeMasterPro.exe"))
-
-    (update_root / "update_health_request.txt").write_text(str(tmp_path / "health.ok"), encoding="utf-8")
-    assert not app_main._should_defer_startup_for_update()
-
-    (update_root / "update_health_request.txt").unlink()
-    monkeypatch.setenv("DYEMASTER_UPDATE_SUCCESS_MARKER", str(tmp_path / "health.ok"))
-    assert not app_main._should_defer_startup_for_update()
-
-
-def test_recent_legacy_updater_lock_defers_startup(monkeypatch, tmp_path):
-    update_root = tmp_path / "DyeMasterPro"
-    update_root.mkdir()
-    (update_root / "update.lock").write_text("", encoding="ascii")
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.delenv("DYEMASTER_UPDATE_SUCCESS_MARKER", raising=False)
-
-    assert app_main._should_defer_startup_for_update()
-
-    (update_root / "update_health_request.txt").write_text(str(tmp_path / "health.ok"), encoding="utf-8")
-    assert not app_main._should_defer_startup_for_update()

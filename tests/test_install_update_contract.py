@@ -127,6 +127,9 @@ def test_update_helper_safety_invariants():
     # user data is excluded from every copy
     for fragment in ("*.db", "*.sqlite", "\\data\"", "\\logs\"", "\\settings\""):
         assert fragment in bat
+    # every tree verification reports WHY it failed into updater.log
+    verify_lines = [l for l in lines if "_verify_update_tree.ps1" in l]
+    assert len(verify_lines) == 4 and all("-LogPath" in l for l in verify_lines)
     # exactly one place relaunches per outcome and the success handshake variable is cleared before relaunch
     assert bat.count('set "DYEMASTER_UPDATE_SUCCESS_MARKER="') >= 3
 
@@ -137,6 +140,7 @@ def test_update_timing_defaults_are_pinned():
     assert sig["crash_grace_attempts"].default == 8      # quick rollback when the new process is gone
     assert sig["max_wait_attempts"].default == 180
     assert sig["settle_seconds"].default == 5
+    assert sig["backup_attempts"].default == 3 and sig["backup_retry_wait_seconds"].default == 5
 
 
 # ------------------------------------------------------------------ transaction/state machine
@@ -157,7 +161,7 @@ def test_release_contract_is_pinned():
     assert "DyeMasterPro.exe" in release
     build = (ROOT / "BUILD.bat").read_text(encoding="utf-8")
     assert 'set "RELEASE_ZIP=dist\\DyeMasterPro.zip"' in build
-    assert 'PyInstaller "%~dp0DyeMasterPro.spec" --clean --noconfirm' in build
+    assert "python -m PyInstaller DyeMasterPro.spec --clean --noconfirm" in build
     source = inspect.getsource(updater.AppUpdater.__init__)
     assert '"bibo-crypto"' in source and '"DyeMaster-pro"' in source and "releases/latest" in source
 
@@ -167,13 +171,10 @@ def test_installer_contract_is_pinned():
     for needle in ("AppId={{E2A5D7B8-2F77-49D5-9B7D-5D7E706D4E91}", "PrivilegesRequired=lowest",
                    "DefaultDirName={localappdata}\\Programs\\{#MyAppName}",
                    "OutputBaseFilename=DyeMasterPro_Setup-{#MyAppVersion}",
-                   "MyAppVersion GetEnv(\"DYE_MASTER_VERSION\")",
-                   "GetVersionNumbersString(AddBackslash(SourcePath) + \"dist\\DyeMasterPro\\DyeMasterPro.exe\")",
-                   "VersionInfoVersion={#MyAppVersionInfo}", "recursesubdirs createallsubdirs"):
+                   "MyAppVersion GetEnv(\"DYE_MASTER_VERSION\")", "recursesubdirs createallsubdirs"):
         assert needle in iss, needle
-    assert "[Run]" not in iss
-    assert "postinstall" not in iss
-    assert 'Filename: "{app}\\{#MyAppExeName}"' in iss
+    run_line = next(l for l in iss.splitlines() if l.startswith("Filename:") and "postinstall" in l)
+    assert "unchecked" in run_line and "skipifsilent" in run_line and "runasoriginaluser" in run_line
 
 
 def test_pyinstaller_spec_contract_is_pinned():
@@ -182,16 +183,6 @@ def test_pyinstaller_spec_contract_is_pinned():
     assert "upx=True" not in spec and spec.count("upx=False") >= 2
     assert "icon=['icon.ico']" in spec and "version=VERSION_RESOURCE" in spec
     assert "COLLECT(" in spec           # onedir build, not onefile
-
-
-def test_standalone_updater_spec_and_build_contract_are_pinned():
-    spec = (ROOT / "DyeMasterUpdater.spec").read_text(encoding="utf-8")
-    build = (ROOT / "BUILD.bat").read_text(encoding="utf-8")
-    assert 'collect_submodules("encodings")' in spec
-    assert 'name="DyeMasterUpdater"' in spec and "console=False" in spec and "upx=False" in spec
-    assert 'DyeMasterUpdater.spec" --clean --noconfirm' in build
-    assert 'copy /Y "dist\\DyeMasterUpdater.exe" "dist\\DyeMasterPro\\DyeMasterUpdater.exe"' in build
-    assert "DyeMasterUpdater.exe" in (ROOT / "updater_main.py").read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ CI gates

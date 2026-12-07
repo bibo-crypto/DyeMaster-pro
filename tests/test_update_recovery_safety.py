@@ -284,7 +284,6 @@ def _prepare_update(monkeypatch, tmp_path, popen):
     update_root = tmp_path / "user-updates"
     monkeypatch.setattr("app.updater.sys.frozen", True, raising=False)
     monkeypatch.setattr("app.updater.sys.executable", str(tmp_path / "DyeMasterPro.exe"))
-    (tmp_path / "DyeMasterUpdater.exe").write_bytes(b"standalone-updater")
     monkeypatch.setattr("app.updater._get_user_update_root", lambda: str(update_root))
     monkeypatch.setattr("app.updater._is_dir_writable", lambda path: True)
     monkeypatch.setattr("app.updater._get_install_dir", lambda: str(tmp_path))
@@ -298,11 +297,7 @@ def _prepare_update(monkeypatch, tmp_path, popen):
     monkeypatch.setattr("app.updater.AppUpdater._find_exe_in_dir", lambda self, root, exe_name: str(Path(root) / "DyeMasterPro.exe"))
     monkeypatch.setattr("app.updater.subprocess.CREATE_NO_WINDOW", 0, raising=False)
     monkeypatch.setattr("app.updater.subprocess.DETACHED_PROCESS", 0, raising=False)
-    def wrapped_popen(args, **kwargs):
-        update_root.mkdir(parents=True, exist_ok=True)
-        (update_root / "update.lock").write_text("test helper active", encoding="ascii")
-        return popen(args, **kwargs)
-    monkeypatch.setattr("app.updater.subprocess.Popen", wrapped_popen)
+    monkeypatch.setattr("app.updater.subprocess.Popen", popen)
     monkeypatch.setattr("app.config.BACKUP_DIR", str(tmp_path / "backups"))
     (tmp_path / "backups").mkdir()
     return updater, update_root
@@ -316,6 +311,9 @@ def test_database_restore_marker_is_written_only_when_the_helper_is_launched(mon
     updater, update_root = _prepare_update(monkeypatch, tmp_path, popen)
     assert updater.download_and_install(INFO, "1.0.5", db_backup_path=str(tmp_path / "backups" / "b.db")) is True
     assert _marker(tmp_path).read_text(encoding="utf-8") == str(tmp_path / "backups" / "b.db")
+    state = read_journal(update_root)
+    assert state["stage"] == "prepared" and state["helper_pid"] == 777
+    assert state["staging_dir"].endswith("_update_staging")
 
 
 def test_failed_helper_launch_leaves_no_restore_marker_and_a_closed_journal(monkeypatch, tmp_path):
@@ -325,7 +323,7 @@ def test_failed_helper_launch_leaves_no_restore_marker_and_a_closed_journal(monk
     updater, update_root = _prepare_update(monkeypatch, tmp_path, broken)
     assert updater.download_and_install(INFO, "1.0.5", db_backup_path=str(tmp_path / "backups" / "b.db")) is False
     assert not _marker(tmp_path).exists()
-    assert read_journal(update_root) is None
+    assert read_journal(update_root)["stage"] == "aborted"
 
 
 def test_failed_validation_leaves_no_restore_marker(monkeypatch, tmp_path):
@@ -339,10 +337,16 @@ def test_failed_validation_leaves_no_restore_marker(monkeypatch, tmp_path):
 def test_second_update_while_one_is_active_does_not_disturb_the_first(monkeypatch, tmp_path):
     updater, update_root = _prepare_update(monkeypatch, tmp_path, lambda *a, **k: SimpleNamespace(pid=5))
     assert updater.download_and_install(INFO, "1.0.5", db_backup_path=str(tmp_path / "backups" / "b.db")) is True
-    assert (update_root / "update.lock").is_file()
+    first_script = (update_root / "_update_journal.ps1").read_bytes()
+    first_bat = next(update_root.glob("*_update.bat")).read_bytes()
+    staging = tmp_path / "_update_staging"
+    assert staging.is_dir()
     assert updater.download_and_install(INFO, "1.0.6", db_backup_path=str(tmp_path / "backups" / "c.db")) is False
-    assert read_journal(update_root) is None
-    assert (update_root / "update.lock").is_file(), "in-flight updater lock must not be disturbed"
+    state = read_journal(update_root)
+    assert state["stage"] == "prepared" and state["version"] == "1.0.5"
+    assert (update_root / "_update_journal.ps1").read_bytes() == first_script
+    assert next(update_root.glob("*_update.bat")).read_bytes() == first_bat, "running helper must not be deleted"
+    assert staging.is_dir(), "in-flight staging must not be cleaned by a refused second update"
     assert _marker(tmp_path).read_text(encoding="utf-8").endswith("b.db")
 
 
