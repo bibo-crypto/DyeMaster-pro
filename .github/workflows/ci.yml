@@ -90,21 +90,43 @@ jobs:
           if ($vi.ProductName -ne "DyeMaster Pro" -or -not $vi.FileVersion.StartsWith($env:RELEASE_VERSION.Split("-")[0])) { throw "Executable is missing its Windows version resource (ProductName=$($vi.ProductName), FileVersion=$($vi.FileVersion))" }
           $installDir = Join-Path $env:RUNNER_TEMP "DyeMasterPro-install-smoke"
           $setup = Join-Path $PWD "installer_output\DyeMasterPro_Setup-$env:RELEASE_VERSION.exe"
-          $proc = Start-Process -FilePath $setup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir") -Wait -PassThru
+          $installLog = Join-Path $env:RUNNER_TEMP "installer-silent.log"
+          $proc = Start-Process -FilePath $setup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir", "/LOG=$installLog") -Wait -PassThru
+          Copy-Item -LiteralPath $installLog -Destination (Join-Path $PWD "installer_output\installer-silent.log") -Force -ErrorAction SilentlyContinue
           if ($proc.ExitCode -ne 0) { throw "Silent installer failed with exit code $($proc.ExitCode)" }
+          $logText = Get-Content -LiteralPath $installLog -Raw
+          if ($logText -match "CreateProcess failed") { throw "Installer log contains a CreateProcess failure (see installer-silent.log)" }
+          if ($logText -notmatch "Executable readable after installation") { throw "Installer did not confirm that the executable is readable after installation (see installer-silent.log)" }
           $installedExe = Join-Path $installDir "DyeMasterPro.exe"
           if (!(Test-Path $installedExe)) { throw "Installed executable missing after silent install" }
+          # Required PyInstaller runtime files are present in the INSTALLED tree.
+          foreach ($required in @("version.txt", "base_library.zip", "VCRUNTIME140.dll", "tcl86t.dll", "tk86t.dll", "_tkinter.pyd")) {
+            if (!(Test-Path (Join-Path $installDir $required))) { throw "Installed tree is missing $required" }
+          }
+          if (@(Get-ChildItem -LiteralPath $installDir -Filter "python3*.dll").Count -lt 1) { throw "Installed tree is missing the Python runtime DLL" }
+          # Per-user install: no explicit deny ACEs on the executable, readable by the current user, no Mark of the Web.
+          $deny = @((Get-Acl -LiteralPath $installedExe).Access | Where-Object { $_.AccessControlType -eq "Deny" })
+          if ($deny.Count -gt 0) { throw "Installed executable has explicit deny ACEs: $($deny.IdentityReference -join ', ')" }
+          $stream = [IO.File]::OpenRead($installedExe); $stream.Dispose()
+          if (Get-Item -LiteralPath $installedExe -Stream Zone.Identifier -ErrorAction SilentlyContinue) { throw "Installed executable carries a Mark of the Web (Zone.Identifier)" }
           $app = Start-Process -FilePath $installedExe -WorkingDirectory $installDir -PassThru
           Start-Sleep -Seconds 8
           $app.Refresh()
           if ($app.HasExited) { throw "Installed application exited during startup smoke test (exit code $($app.ExitCode))" }
           Stop-Process -Id $app.Id -Force
           Write-Host "Installed application startup smoke test passed."
+          # Uninstall must remove the program but never the user's data.
+          $dataDir = Join-Path $env:LOCALAPPDATA "DyeMasterPro\data"
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $sentinel = Join-Path $dataDir "ci-uninstall-sentinel.db"
+          Set-Content -LiteralPath $sentinel -Value "user data must survive uninstall"
           $uninstaller = Join-Path $installDir "unins000.exe"
-          if (Test-Path $uninstaller) {
-            $un = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
-            if ($un.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($un.ExitCode)" }
-          }
+          if (!(Test-Path $uninstaller)) { throw "Uninstaller missing after installation" }
+          $un = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+          if ($un.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($un.ExitCode)" }
+          if (Test-Path $installedExe) { throw "Uninstall left the executable behind" }
+          if (!(Test-Path $sentinel)) { throw "Uninstall removed user data" }
+          Remove-Item -LiteralPath $sentinel -Force
       - name: Scan release payload and installer with Microsoft Defender
         shell: pwsh
         run: |
@@ -136,4 +158,5 @@ jobs:
           path: |
             dist/DyeMasterPro.zip
             installer_output/DyeMasterPro_Setup-*.exe
+            installer_output/installer-silent.log
           if-no-files-found: warn
