@@ -175,6 +175,13 @@ def test_installer_contract_is_pinned():
         assert needle in iss, needle
     run_line = next(l for l in iss.splitlines() if l.startswith("Filename:") and "postinstall" in l)
     assert "unchecked" in run_line and "skipifsilent" in run_line and "runasoriginaluser" in run_line
+    # the launch is gated on the executable being READABLE (an antivirus hold shows up as CreateProcess code 5)
+    assert "Check: CanLaunchNow" in run_line
+    assert sum(1 for l in iss.splitlines() if l.strip() == "[Run]") == 1 and "[Code]" in iss
+    for needle in ("function WaitUntilReadable", "GetSHA1OfFile(FileName)", "CurStep = ssPostInstall",
+                   "Executable readable after installation", "function CanLaunchNow"):
+        assert needle in iss, needle
+    assert "PrivilegesRequired=lowest" in iss and "PrivilegesRequiredOverridesAllowed" not in iss
 
 
 def test_pyinstaller_spec_contract_is_pinned():
@@ -193,6 +200,8 @@ def test_ci_gates_cannot_be_removed():
     assert all(job.get("timeout-minutes") for job in jobs.values()), "every CI job needs a timeout"
     windows = next(job for job in jobs.values() if "windows" in str(job.get("runs-on", "")))
     steps = " ".join(str(step.get("run", "")) + " " + str(step.get("name", "")) for step in windows["steps"])
-    for required in ("-m windows", "BUILD.bat", "Start-MpScan", "installer", "DyeMasterPro_Setup"):
+    for required in ("-m windows", "BUILD.bat", "Start-MpScan", "installer", "DyeMasterPro_Setup",
+                     "/LOG=", "Executable readable after installation", "Zone.Identifier", "AccessControlType",
+                     "unins000.exe", "ci-uninstall-sentinel", "python3*.dll"):
         assert required in steps, f"Windows CI no longer runs/checks: {required}"
     assert "update-manifest" not in steps and "signing" not in steps.lower()

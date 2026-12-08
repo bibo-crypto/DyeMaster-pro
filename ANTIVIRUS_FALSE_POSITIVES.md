@@ -45,3 +45,9 @@ Get-MpThreat | Select-Object -Last 5 | Format-List ThreatName,SeverityID,IsActiv
    `DyeMaster_update_diagnostics.txt` من سطح المكتب. أو افتح `%LOCALAPPDATA%\DyeMasterPro\logs\updater.log` بالـ Notepad.
 4. المحدّث بيستنى النسخة الجديدة لحد دقيقتين لو لسه شغّالة (بداية بطيئة أثناء فحص الـ antivirus)، وبيرجّع
    فوراً (بعد ~10 ثواني) لو العملية اتقفلت أو اتحجبت.
+
+## رسالة `CreateProcess failed; code 5. Access is denied` في آخر التثبيت
+دي رسالة Inno Setup لما يحاول يشغّل `DyeMasterPro.exe` وWindows (غالباً الـ antivirus) رافض يسلّم الملف.
+الـ installer دلوقتي **بيستنى (حتى 30 ثانية) لحد ما يقدر يقرأ الـ exe فعلاً** قبل ما يعرض خيار التشغيل. لو لسه محجوب
+بيظهر لك شرح واضح بدل الخطأ، والبرنامج يتفتح بعدين من Start menu. التثبيت نفسه والبيانات مبتتغيّرش.
+الدليل في سجل التثبيت (`/LOG=`): السطر `Executable readable after installation` أو `Executable NOT readable ...`.
