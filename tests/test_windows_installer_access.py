@@ -33,6 +33,29 @@ def _icacls(*args):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def _restore_acl(path: Path, user: str):
+    """Restore the test file ACL even when the deny ACE blocks normal cleanup."""
+    result = subprocess.run(
+        ["icacls", str(path), "/remove:d", user],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    if result.returncode == 0:
+        return
+    subprocess.run(
+        ["takeown", "/f", str(path)],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+        check=True,
+    )
+    _icacls(str(path), "/grant", f"{user}:F")
+    _icacls(str(path), "/remove:d", user)
+
+
 def test_blocked_executable_fails_with_access_denied_and_nothing_else_changes(tmp_path):
     user = os.environ["USERNAME"]
     install = tmp_path / "Local" / "Programs" / "DyeMaster Pro"
@@ -54,7 +77,7 @@ def test_blocked_executable_fails_with_access_denied_and_nothing_else_changes(tm
             exe.read_bytes()                         # ... and the file cannot be read either: a read probe detects it
         assert _tree_hash(data) == before_data       # user data untouched by the failed launch
     finally:
-        _icacls(str(exe), "/remove:d", user)
+        _restore_acl(exe, user)
 
     assert _tree_hash(install) == before_install     # installation tree untouched
     assert _tree_hash(data) == before_data
